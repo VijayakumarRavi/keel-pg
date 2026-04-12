@@ -24,8 +24,8 @@
   "customManagers": [
     {
       "customType": "regex",
-      "fileMatch": [
-        "^docker-bake\\.hcl$"
+      "managerFilePatterns": [
+        "/^docker-bake\\.hcl$/"
       ],
       "matchStrings": [
         "# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>[^\\s]+)\\s+\"(?<currentValue>[^\"]+)\"",

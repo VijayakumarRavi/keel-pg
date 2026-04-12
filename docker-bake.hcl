@@ -1,9 +1,9 @@
 variable "APP" {
-  default = "ghcr.io/vijayakumarravi/autopgbackrest"
+  default = "git.robin.vjlab.dev/vijay/autopgbackrest"
 }
 
 variable "SOURCE" {
-  default = "https://github.com/VijayakumarRavi/autopgbackrest"
+  default = "https://git.robin.vjlab.dev/vijay/autopgbackrest"
 }
 
 variable "SUPERCRONIC_VERSION" {

@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 env:
-  REGISTRY: ghcr.io
+  REGISTRY: git.robin.vjlab.dev
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
@@ -33,7 +33,7 @@ jobs:
       - name: Login to GHCR
         uses: docker/login-action@v4
         with:
-          registry: ghcr.io
+          registry: git.robin.vjlab.dev
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 

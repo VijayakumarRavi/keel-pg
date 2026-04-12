@@ -9,20 +9,15 @@ on:
       - entrypoint.sh
   workflow_dispatch:
 
-env:
-  REGISTRY: git.robin.vjlab.dev
-  IMAGE_NAME: ${{ github.repository }}
-
 jobs:
   build-and-push:
     runs-on: docker
-    permissions:
-      contents: read
-      packages: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          token: ${{ secrets.BOTPUNK_TOKEN }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -30,12 +25,12 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Login to GHCR
+      - name: Login to Registry
         uses: docker/login-action@v4
         with:
-          registry: git.robin.vjlab.dev
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          registry: ${{ vars.ACTIONS_REGISTRY }}
+          username: ${{ forgejo.actor }}
+          password: ${{ secrets.BOTPUNK_TOKEN }}
 
       - name: Build & Push
         run: |
@@ -44,5 +39,5 @@ jobs:
             --load=false \
             --progress=plain \
             --file docker-bake.hcl \
-            --set *.labels.org.opencontainers.image.revision=${{ github.sha }} \
-            --set *.labels.org.opencontainers.image.source=${{ github.repositoryUrl }}
+            --set *.labels.org.opencontainers.image.revision=${{ forgejo.sha }} \
+            --set *.labels.org.opencontainers.image.source=${{ forgejo.repositoryUrl }}

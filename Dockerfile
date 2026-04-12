@@ -13,7 +13,7 @@ ENV PGDATA=/var/lib/postgresql/${PG_MAJOR}/data
 ENV PGBACK_DATA=/var/lib/pgbackrest
 
 # --- Install Dependencies & Tools ---
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
     jq \
     wget \
     bash \

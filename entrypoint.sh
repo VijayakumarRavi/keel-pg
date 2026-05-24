@@ -50,11 +50,16 @@ fi
 log_message "🚀 Starting Container Initialization..."
 mkdir -p $PGDATA
 mkdir -p "$PGBACK_DATA"
-chown -R $PGUSER:$PGUSER $PGDATA
-chown -R "$PGUSER:$PGUSER" "$PGBACK_DATA"
+chown $PGUSER:$PGUSER $PGDATA
+chown "$PGUSER:$PGUSER" "$PGBACK_DATA"
 chown -R $PGUSER:$PGUSER /var/log/pgbackrest
 chown -R $PGUSER:$PGUSER /etc/pgbackrest
 chown -R $PGUSER:$PGUSER /tmp/pgbackrest
+
+# Migrate password to secure env var, avoiding persistence to disk
+if [ -n "${PGBACK_PASSWORD:-}" ]; then
+    export PGBACKREST_REPO1_CIPHER_PASS="$PGBACK_PASSWORD"
+fi
 
 if [ ! -f "$PG_CONF" ]; then
     log_message "📄 No pgbackrest.conf found. Generating default local config..."
@@ -80,7 +85,6 @@ repo1-bundle=y
 repo1-block=y
 repo1-path=$PGBACK_DATA
 repo1-cipher-type=aes-256-cbc
-repo1-cipher-pass=$PGBACK_PASSWORD
 repo1-retention-archive=2
 repo1-retention-full=2
 repo1-retention-full-type=count
@@ -156,7 +160,7 @@ EOF
 fi
 chown "$PGUSER:$PGUSER" $CRONFILE
 log_message "⏰ Starting Supercronic daemon..."
-gosu $PGUSER supercronic -debug -inotify $CRONFILE > /var/log/pgbackrest/supercronic.log 2>&1 &
+gosu $PGUSER supercronic -debug -inotify $CRONFILE 2>&1 | tee -a /var/log/pgbackrest/supercronic.log &
 
 (
     log_message "⏳ (Background) Waiting for PostgreSQL to be ready..."

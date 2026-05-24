@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
 
+ARG POSTGRES_TAG
+
 # --- Builder Stage ---
 FROM alpine:3.19 AS builder
 ARG TARGETARCH
@@ -14,8 +16,8 @@ RUN apk add --no-cache wget && \
     && chmod +x /supercronic
 
 # --- Final Stage ---
-ARG POSTGRES_TAG=18
 FROM postgres:${POSTGRES_TAG}-trixie
+ARG TARGETARCH
 
 ENV TZ=UTC
 ENV LANG=en_US.utf8
@@ -25,14 +27,15 @@ ENV PGDATA=/var/lib/postgresql/${PG_MAJOR}/data
 ENV PGBACK_DATA=/var/lib/pgbackrest
 
 # --- Install Dependencies & Tools ---
-# renovate: datasource=github-releases depName=pgbackrest/pgbackrest extractVersion=^release/(?<version>.*)$
-ARG PGBACKREST_VERSION="2.58"
+ARG PGBACKREST_VERSION
 
 # Packages are pinned where practical to ensure build determinism
-RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    if [ "$TARGETARCH" = "arm" ]; then PGBACKREST_PKG="pgbackrest"; else PGBACKREST_PKG="pgbackrest=${PGBACKREST_VERSION}*"; fi && \
+    apt-get install -y --no-install-recommends \
     jq \
     bash \
-    pgbackrest=${PGBACKREST_VERSION}* \
+    ${PGBACKREST_PKG} \
     ca-certificates \
     postgresql-client \
     && apt-get clean \

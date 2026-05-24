@@ -17,7 +17,6 @@ RUN apk add --no-cache wget && \
 
 # --- Final Stage ---
 FROM postgres:${POSTGRES_TAG}-trixie
-ARG TARGETARCH
 
 ENV TZ=UTC
 ENV LANG=en_US.utf8
@@ -30,12 +29,10 @@ ENV PGBACK_DATA=/var/lib/pgbackrest
 ARG PGBACKREST_VERSION
 
 # Packages are pinned where practical to ensure build determinism
-RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
-    if [ "$TARGETARCH" = "arm" ]; then PGBACKREST_PKG="pgbackrest"; else PGBACKREST_PKG="pgbackrest=${PGBACKREST_VERSION}*"; fi && \
-    apt-get install -y --no-install-recommends \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
     jq \
     bash \
-    ${PGBACKREST_PKG} \
+    pgbackrest=${PGBACKREST_VERSION}* \
     ca-certificates \
     postgresql-client \
     && apt-get clean \

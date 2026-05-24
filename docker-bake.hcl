@@ -66,5 +66,5 @@ target "image" {
 
   cache-from = ["type=registry,ref=${APP}:buildcache-${split(".", tag)[0]}"]
   cache-to   = ["type=registry,ref=${APP}:buildcache-${split(".", tag)[0]},mode=max,oci-mediatypes=true"]
-  platforms  = ["linux/amd64", "linux/arm64", "linux/arm/v7"]
+  platforms  = ["linux/amd64", "linux/arm64"]
 }

@@ -10,8 +10,26 @@ on:
   workflow_dispatch:
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.get-targets.outputs.targets }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Get targets
+        id: get-targets
+        run: |
+          TARGETS=$(docker buildx bake image --print | jq -c '.group.image.targets')
+          echo "targets=$TARGETS" >> $GITHUB_OUTPUT
+
   build-and-push:
+    needs: prepare
     runs-on: docker
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.prepare.outputs.targets) }}
 
     steps:
       - name: Checkout repository
@@ -34,7 +52,7 @@ jobs:
 
       - name: Build & Push
         run: |
-          docker buildx bake \
+          docker buildx bake ${{ matrix.target }} \
             --push \
             --load=false \
             --progress=plain \

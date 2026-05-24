@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG POSTGRES_TAG
+ARG POSTGRES_TAG="18.4"
 
 # --- Builder Stage ---
 FROM alpine:3.19 AS builder

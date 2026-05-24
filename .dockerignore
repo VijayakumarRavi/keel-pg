@@ -1,0 +1,13 @@
+.git
+.github
+.forgejo
+.gitignore
+README.md
+Readme.md
+docs
+tmp
+tests
+*.log
+.env
+docker-bake.hcl
+renovate.json

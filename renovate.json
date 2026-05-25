@@ -37,6 +37,11 @@
     {
       "matchDatasources": ["docker"],
       "matchPackageNames": ["postgres"],
+      "groupName": "postgres docker tags"
+    },
+    {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["postgres"],
       "matchCurrentVersion": "/^18\\./",
       "allowedVersions": "18.x"
     },

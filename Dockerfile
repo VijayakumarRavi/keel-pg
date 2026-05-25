@@ -3,7 +3,7 @@
 ARG POSTGRES_TAG="18.4"
 
 # --- Builder Stage ---
-FROM alpine:3.19 AS builder
+FROM alpine:3.23 AS builder
 ARG TARGETARCH
 ARG SUPERCRONIC_VERSION
 

@@ -22,7 +22,7 @@ function "pg_tags" {
     # renovate: datasource=docker depName=postgres
     "18.4",
     # renovate: datasource=docker depName=postgres
-    "17.9",
+    "17.10",
     # renovate: datasource=docker depName=postgres
     "16.13",
     # renovate: datasource=docker depName=postgres

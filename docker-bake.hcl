@@ -24,11 +24,11 @@ function "pg_tags" {
     # renovate: datasource=docker depName=postgres
     "17.10",
     # renovate: datasource=docker depName=postgres
-    "16.13",
+    "16.14",
     # renovate: datasource=docker depName=postgres
-    "15.17",
+    "15.18",
     # renovate: datasource=docker depName=postgres
-    "14.22"
+    "14.23"
   ]
 }
 

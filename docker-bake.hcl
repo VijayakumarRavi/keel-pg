@@ -13,7 +13,7 @@ variable "SUPERCRONIC_VERSION" {
 
 variable "SHOUTRRR_VERSION" {
   # renovate: datasource=github-releases depName=nicholas-fedor/shoutrrr
-  default = "v0.15.0"
+  default = "v0.15.1"
 }
 
 variable "PGBACKREST_VERSION" {

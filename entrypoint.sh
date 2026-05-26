@@ -50,15 +50,17 @@ chown -R "$PGUSER:$PGUSER" /var/log/pgbackrest
 chown -R "$PGUSER:$PGUSER" /etc/pgbackrest
 chown -R "$PGUSER:$PGUSER" /tmp/pgbackrest
 
-if [ -n "${PGBACK_PASSWORD:-}" ]; then
-    export PGBACKREST_REPO1_CIPHER_PASS="$PGBACK_PASSWORD"
-    CIPHER_TYPE="aes-256-cbc"
+export PGBACKREST_REPO1_TYPE="${PGBACKREST_REPO1_TYPE:-posix}"
+export PGBACKREST_REPO1_PATH="${PGBACKREST_REPO1_PATH:-$PGBACK_DATA}"
+
+if [ -n "${PGBACKREST_REPO1_CIPHER_PASS:-}" ]; then
+    export PGBACKREST_REPO1_CIPHER_TYPE="${PGBACKREST_REPO1_CIPHER_TYPE:-aes-256-cbc}"
 else
-    CIPHER_TYPE="none"
+    export PGBACKREST_REPO1_CIPHER_TYPE="${PGBACKREST_REPO1_CIPHER_TYPE:-none}"
 fi
 
-REPO_TYPE="${PGBACKREST_REPO1_TYPE:-posix}"
-REPO_PATH="${PGBACKREST_REPO1_PATH:-$PGBACK_DATA}"
+export PGBACKREST_REPO1_RETENTION_FULL="${PGBACKREST_REPO1_RETENTION_FULL:-2}"
+export PGBACKREST_REPO1_RETENTION_ARCHIVE="${PGBACKREST_REPO1_RETENTION_ARCHIVE:-2}"
 
 if [ ! -f "$PG_CONF" ]; then
     log_message "📄 No pgbackrest.conf found. Generating default local config..."
@@ -80,14 +82,8 @@ process-max=2
 log-level-console=info
 log-level-file=detail
 
-repo1-type=$REPO_TYPE
-repo1-path=$REPO_PATH
 repo1-bundle=y
 repo1-block=y
-repo1-cipher-type=$CIPHER_TYPE
-repo1-retention-archive=2
-repo1-retention-full=2
-repo1-retention-full-type=count
 EOF
     chmod 640 "$PG_CONF"
     chown root:postgres "$PG_CONF"
@@ -140,13 +136,6 @@ max_wal_senders = 10
 ssl=on
 ssl_cert_file = '/var/lib/postgresql/certs/server.crt'
 ssl_key_file = '/var/lib/postgresql/certs/server.key'
-
-logging_collector = on
-log_directory = '/var/log/pgbackrest/postgres'
-log_filename = 'postgresql-%Y-%m-%d.log'
-log_file_mode = 0777
-log_rotation_age = 1d
-log_truncate_on_rotation = on
 CONF
 cat <<CONF >> "\$PGDATA/pg_hba.conf"
 local   all             all                                     trust
@@ -166,11 +155,12 @@ if [ ! -f "$CRONFILE" ]; then
 0 1 * * 0 pgbackrest --stanza=production backup --repo=1 --type=full
 0 1 * * 1-6 pgbackrest --stanza=production backup --repo=1 --type=diff
 0 2-23 * * * pgbackrest --stanza=production backup --repo=1 --type=incr
+0 4 * * 0 pgbackrest --stanza=production verify
 EOF
 fi
 chown "$PGUSER:$PGUSER" "$CRONFILE"
 log_message "⏰ Starting Supercronic daemon..."
-gosu $PGUSER supercronic -debug -inotify "$CRONFILE" 2>&1 | tee -a /var/log/pgbackrest/supercronic.log &
+gosu "$PGUSER" supercronic -debug -inotify "$CRONFILE" >&2 &
 
 (
     log_message "⏳ (Background) Waiting for PostgreSQL to be ready..."

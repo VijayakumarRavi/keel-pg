@@ -118,6 +118,8 @@ By default, Supercronic executes:
 | `PGBACKREST_REPO1_CIPHER_PASS` | No | *None* | Enables AES-256-CBC encryption for backups natively. |
 | `PGBACKREST_REPO1_RETENTION_FULL` | No | `2` | Number of full backups to retain. |
 | `PGBACKREST_REPO1_RETENTION_ARCHIVE` | No | `2` | Number of archive backups to retain. |
+| `NOTIFICATION_URL` | No | *None* | Shoutrrr URL for backup alerts. See [supported services](https://shoutrrr.nickfedor.com/latest/services/overview). |
+| `INSTANCE_NAME` | No | `postgres` | Name of the database instance used in notifications. |
 | `TZ` | No | `UTC` | Timezone for cron schedules (e.g. `America/New_York`). |
 | `CRONFILE` | No | `/etc/pgbackrest/cronjob` | Path to a custom schedule file. |
 | `PGDATA` | No | `/var/lib/postgresql/17/data` | Path to the database data directory. |

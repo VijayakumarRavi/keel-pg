@@ -152,9 +152,9 @@ CRONFILE="${CRONFILE:-/etc/pgbackrest/cronjob}"
 if [ ! -f "$CRONFILE" ]; then
     log_message "⏰ Generating default cron schedule..."
     cat <<EOF > "$CRONFILE"
-0 1 * * 0 pgbackrest --stanza=production backup --repo=1 --type=full
-0 1 * * 1-6 pgbackrest --stanza=production backup --repo=1 --type=diff
-0 2-23 * * * pgbackrest --stanza=production backup --repo=1 --type=incr
+0 1 * * 0 /usr/local/bin/run-backup.sh full
+0 1 * * 1-6 /usr/local/bin/run-backup.sh diff
+0 2-23 * * * /usr/local/bin/run-backup.sh incr
 0 4 * * 0 pgbackrest --stanza=production verify
 EOF
 fi
@@ -180,7 +180,7 @@ gosu "$PGUSER" supercronic -debug -inotify "$CRONFILE" >&2 &
         log_message "⚙️ (Background) Stanza not found. Creating..."
         if gosu "$PGUSER" pgbackrest --stanza=production --log-level-console=info stanza-create; then
             log_message "✅ Stanza created. Triggering initial backup..."
-            if gosu "$PGUSER" pgbackrest --stanza=production --type=full --log-level-console=info backup; then
+            if /usr/local/bin/run-backup.sh full; then
                 log_message "✅ Initial backup completed successfully."
             else
                 log_message "❌ Initial backup failed! Stopping container to prevent data vulnerability."

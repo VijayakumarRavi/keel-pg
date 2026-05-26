@@ -11,6 +11,11 @@ variable "SUPERCRONIC_VERSION" {
   default = "v0.2.45"
 }
 
+variable "SHOUTRRR_VERSION" {
+  # renovate: datasource=github-releases depName=nicholas-fedor/shoutrrr
+  default = "v0.15.0"
+}
+
 variable "PGBACKREST_VERSION" {
   # renovate: datasource=github-releases depName=pgbackrest/pgbackrest extractVersion=^release/(?<version>.*)$
   default = "2.58"
@@ -45,6 +50,7 @@ target "image" {
   args = {
     POSTGRES_TAG = "${tag}"
     SUPERCRONIC_VERSION = "${SUPERCRONIC_VERSION}"
+    SHOUTRRR_VERSION = "${SHOUTRRR_VERSION}"
     PGBACKREST_VERSION = "${PGBACKREST_VERSION}"
   }
 

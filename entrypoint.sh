@@ -35,31 +35,30 @@ generate_ssl_cert() {
 
 generate_ssl_cert
 
-_shutdown() {
-    log_message "🛑 Received termination signal. Forwarding to Postgres..."
-    kill -TERM "$child_pid" 2>/dev/null
-    wait "$child_pid"
-}
-trap _shutdown SIGTERM SIGINT
-
 if [ "$1" != "postgres" ]; then
     log_message "⚠️ Not starting PostgreSQL server, passing through to original entrypoint..."
     exec docker-entrypoint.sh "$@"
 fi
 
 log_message "🚀 Starting Container Initialization..."
-mkdir -p $PGDATA
+mkdir -p "$PGDATA"
 mkdir -p "$PGBACK_DATA"
-chown $PGUSER:$PGUSER $PGDATA
+mkdir -p /var/log/pgbackrest /etc/pgbackrest /tmp/pgbackrest
+chown "$PGUSER:$PGUSER" "$PGDATA"
 chown "$PGUSER:$PGUSER" "$PGBACK_DATA"
-chown -R $PGUSER:$PGUSER /var/log/pgbackrest
-chown -R $PGUSER:$PGUSER /etc/pgbackrest
-chown -R $PGUSER:$PGUSER /tmp/pgbackrest
+chown -R "$PGUSER:$PGUSER" /var/log/pgbackrest
+chown -R "$PGUSER:$PGUSER" /etc/pgbackrest
+chown -R "$PGUSER:$PGUSER" /tmp/pgbackrest
 
-# Migrate password to secure env var, avoiding persistence to disk
 if [ -n "${PGBACK_PASSWORD:-}" ]; then
     export PGBACKREST_REPO1_CIPHER_PASS="$PGBACK_PASSWORD"
+    CIPHER_TYPE="aes-256-cbc"
+else
+    CIPHER_TYPE="none"
 fi
+
+REPO_TYPE="${PGBACKREST_REPO1_TYPE:-posix}"
+REPO_PATH="${PGBACKREST_REPO1_PATH:-$PGBACK_DATA}"
 
 if [ ! -f "$PG_CONF" ]; then
     log_message "📄 No pgbackrest.conf found. Generating default local config..."
@@ -81,10 +80,11 @@ process-max=2
 log-level-console=info
 log-level-file=detail
 
+repo1-type=$REPO_TYPE
+repo1-path=$REPO_PATH
 repo1-bundle=y
 repo1-block=y
-repo1-path=$PGBACK_DATA
-repo1-cipher-type=aes-256-cbc
+repo1-cipher-type=$CIPHER_TYPE
 repo1-retention-archive=2
 repo1-retention-full=2
 repo1-retention-full-type=count
@@ -95,22 +95,33 @@ fi
 
 if [ -z "$(ls -A "$PGDATA" 2>/dev/null)" ]; then
     log_message "🔍 Data directory is empty. Checking for existing backups with provided configuration..."
-    if BACKUP_INFO=$(gosu $PGUSER pgbackrest --stanza=production info --output=json 2>/dev/null); then
-        BACKUP_COUNT=$(echo "$BACKUP_INFO" | jq -r ".[] | select(.name==\"production\") | .backup | length // 0")
+    
+    if BACKUP_INFO=$(gosu "$PGUSER" pgbackrest --stanza=production info --output=json 2>/dev/null); then
+        # Check backups for 'production' stanza
+        BACKUP_COUNT=$(echo "$BACKUP_INFO" | jq -r '.[]? | select(.name=="production") | .backup | length // 0' | head -n 1)
+        BACKUP_COUNT=${BACKUP_COUNT:-0}
+        
+        # Check if there are ANY backups across ALL stanzas
+        TOTAL_BACKUPS=$(echo "$BACKUP_INFO" | jq -r '[.[]? | select(.backup) | .backup[]] | length')
+        TOTAL_BACKUPS=${TOTAL_BACKUPS:-0}
         
         if [ "$BACKUP_COUNT" -gt 0 ]; then
             log_message "♻️  Found $BACKUP_COUNT backup(s). Initiating RESTORE..."
-            if gosu $PGUSER pgbackrest --stanza=production restore --log-level-console=info --delta; then
+            if gosu "$PGUSER" pgbackrest --stanza=production restore --log-level-console=info --delta; then
                 log_message "✅ Restore successful."
             else
                 log_message "❌ Restore failed! Check configuration."
                 exit 1
             fi
+        elif [ "$TOTAL_BACKUPS" -gt 0 ]; then
+            log_message "❌ Repository contains backups for other stanzas, but none for 'production'! Failing to prevent overwrite."
+            exit 1
         else
-            log_message "🆕 Repository accessible but empty. Proceeding to fresh InitDB."
+            log_message "🆕 Backup repository is accessible and empty. Proceeding to fresh InitDB."
         fi
     else
-        log_message "🆕 Repository check failed (likely uninitialized). Proceeding to fresh InitDB."
+        log_message "❌ Repository access or pgbackrest info failed! Possible corruption or bad credentials."
+        exit 1
     fi
 fi
 
@@ -147,32 +158,47 @@ EOF
     chmod +x /docker-entrypoint-initdb.d/99_pgbackrest_config.sh
 fi
 
-if [ -z "$CRONFILE" ]; then
-    CRONFILE="/etc/pgbackrest/cronjob"
-fi
-if [ ! -f $CRONFILE ]; then
+CRONFILE="${CRONFILE:-/etc/pgbackrest/cronjob}"
+
+if [ ! -f "$CRONFILE" ]; then
     log_message "⏰ Generating default cron schedule..."
-    cat <<EOF > $CRONFILE
+    cat <<EOF > "$CRONFILE"
 0 1 * * 0 pgbackrest --stanza=production backup --repo=1 --type=full
 0 1 * * 1-6 pgbackrest --stanza=production backup --repo=1 --type=diff
 0 2-23 * * * pgbackrest --stanza=production backup --repo=1 --type=incr
 EOF
 fi
-chown "$PGUSER:$PGUSER" $CRONFILE
+chown "$PGUSER:$PGUSER" "$CRONFILE"
 log_message "⏰ Starting Supercronic daemon..."
-gosu $PGUSER supercronic -debug -inotify $CRONFILE 2>&1 | tee -a /var/log/pgbackrest/supercronic.log &
+gosu $PGUSER supercronic -debug -inotify "$CRONFILE" 2>&1 | tee -a /var/log/pgbackrest/supercronic.log &
 
 (
     log_message "⏳ (Background) Waiting for PostgreSQL to be ready..."
-    until pg_isready -U postgres -h 127.0.0.1 -q; do sleep 2; done
+    TIMEOUT=60
+    ELAPSED=0
+    until pg_isready -U "${POSTGRES_USER:-postgres}" -h 127.0.0.1 -q; do
+        sleep 2
+        ELAPSED=$((ELAPSED + 2))
+        if [ "$ELAPSED" -ge "$TIMEOUT" ]; then
+            log_message "❌ (Background) PostgreSQL failed to become ready within ${TIMEOUT}s. Stopping container!"
+            kill -TERM 1
+            exit 1
+        fi
+    done
     log_message "✅ (Background) PostgreSQL is UP."
-    if ! gosu $PGUSER pgbackrest --stanza=production check >/dev/null 2>&1; then
+    if ! gosu "$PGUSER" pgbackrest --stanza=production check >/dev/null 2>&1; then
         log_message "⚙️ (Background) Stanza not found. Creating..."
-        if gosu $PGUSER pgbackrest --stanza=production --log-level-console=info stanza-create; then
+        if gosu "$PGUSER" pgbackrest --stanza=production --log-level-console=info stanza-create; then
             log_message "✅ Stanza created. Triggering initial backup..."
-            gosu $PGUSER pgbackrest --stanza=production --type=full --log-level-console=info backup || true
+            if gosu "$PGUSER" pgbackrest --stanza=production --type=full --log-level-console=info backup; then
+                log_message "✅ Initial backup completed successfully."
+            else
+                log_message "❌ Initial backup failed! Stopping container to prevent data vulnerability."
+                kill -TERM 1
+            fi
         else
-            log_message "⚠️ Stanza creation failed (or was done by another node)."
+            log_message "❌ Stanza creation failed! Stopping container to prevent silent backup failures."
+            kill -TERM 1
         fi
     else
         log_message "✅ Stanza is healthy."
@@ -180,6 +206,4 @@ gosu $PGUSER supercronic -debug -inotify $CRONFILE 2>&1 | tee -a /var/log/pgback
 ) &
 
 log_message "🐘 Starting PostgreSQL..."
-/usr/local/bin/docker-entrypoint.sh "$@" &
-child_pid=$!
-wait "$child_pid"
+exec /usr/local/bin/docker-entrypoint.sh "$@"

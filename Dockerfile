@@ -33,6 +33,7 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-ins
     jq \
     bash \
     tini \
+    tzdata \
     pgbackrest=${PGBACKREST_VERSION}* \
     ca-certificates \
     postgresql-client \
@@ -44,5 +45,8 @@ COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/entrypoint.sh"]
+
+HEALTHCHECK --interval=1m --timeout=10s --start-period=1m --retries=3 \
+    CMD pg_isready -U "${POSTGRES_USER:-postgres}" -h 127.0.0.1 && pgbackrest --stanza=production check || exit 1
 
 CMD ["postgres"]

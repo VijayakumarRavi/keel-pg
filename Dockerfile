@@ -32,6 +32,7 @@ ARG PGBACKREST_VERSION
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
     jq \
     bash \
+    tini \
     pgbackrest=${PGBACKREST_VERSION}* \
     ca-certificates \
     postgresql-client \
@@ -42,8 +43,6 @@ COPY --from=builder /supercronic /usr/local/bin/supercronic
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-
-STOPSIGNAL SIGINT
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/entrypoint.sh"]
 
 CMD ["postgres"]

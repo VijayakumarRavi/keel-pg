@@ -115,7 +115,10 @@ By default, Supercronic executes:
 | `POSTGRES_USER` | Yes | `postgres` | PostgreSQL superuser name. |
 | `POSTGRES_PASSWORD` | Yes | *None* | PostgreSQL superuser password. |
 | `POSTGRES_DB` | No | `postgres` | Default database name to create on init. |
-| `PGBACK_PASSWORD` | No | *None* | If set, enables `aes-256-cbc` encryption for backups. |
+| `PGBACKREST_REPO1_CIPHER_PASS` | No | *None* | Enables AES-256-CBC encryption for backups natively. |
+| `PGBACKREST_REPO1_RETENTION_FULL` | No | `2` | Number of full backups to retain. |
+| `PGBACKREST_REPO1_RETENTION_ARCHIVE` | No | `2` | Number of archive backups to retain. |
+| `TZ` | No | `UTC` | Timezone for cron schedules (e.g. `America/New_York`). |
 | `CRONFILE` | No | `/etc/pgbackrest/cronjob` | Path to a custom schedule file. |
 | `PGDATA` | No | `/var/lib/postgresql/17/data` | Path to the database data directory. |
 | `PGBACK_DATA` | No | `/var/lib/pgbackrest` | Path to the local backup repository directory. |
@@ -138,7 +141,7 @@ services:
       - POSTGRES_USER=admin
       - POSTGRES_PASSWORD=super_secure_db_password
       - POSTGRES_DB=app_database
-      - PGBACK_PASSWORD=super_secure_encryption_passphrase
+      - PGBACKREST_REPO1_CIPHER_PASS=super_secure_encryption_passphrase
     volumes:
       - pgdata:/var/lib/postgresql/17/data
       - pgbackrest:/var/lib/pgbackrest
@@ -166,7 +169,7 @@ services:
     environment:
       - POSTGRES_USER=admin
       - POSTGRES_PASSWORD=super_secure_db_password
-      - PGBACK_PASSWORD=super_secure_encryption_passphrase
+      - PGBACKREST_REPO1_CIPHER_PASS=super_secure_encryption_passphrase
       
       # Use S3 instead of local disk
       - PGBACKREST_REPO1_TYPE=s3

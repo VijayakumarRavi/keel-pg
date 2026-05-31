@@ -8,7 +8,7 @@ variable "SOURCE" {
 
 variable "SUPERCRONIC_VERSION" {
   # renovate: datasource=github-releases depName=aptible/supercronic
-  default = "v0.2.45"
+  default = "v0.2.46"
 }
 
 variable "SHOUTRRR_VERSION" {

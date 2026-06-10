@@ -1,9 +1,9 @@
 variable "APP" {
-  default = "git.robin.vjlab.dev/vijay/autopgbackrest"
+  default = "git.luffy.vjlab.dev/vijay/autopgbackrest"
 }
 
 variable "SOURCE" {
-  default = "https://git.robin.vjlab.dev/vijay/autopgbackrest"
+  default = "https://git.luffy.vjlab.dev/vijay/autopgbackrest"
 }
 
 variable "SUPERCRONIC_VERSION" {

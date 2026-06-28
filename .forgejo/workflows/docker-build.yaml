@@ -25,7 +25,7 @@ jobs:
 
   build-and-push:
     needs: prepare
-    runs-on: docker
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:

@@ -16,7 +16,7 @@ jobs:
       targets: ${{ steps.get-targets.outputs.targets }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - name: Get targets
         id: get-targets
         run: |
@@ -33,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           token: ${{ secrets.ACTIONS_TOKEN }}
 

@@ -18,7 +18,7 @@ variable "SHOUTRRR_VERSION" {
 
 variable "PGBACKREST_VERSION" {
   # renovate: datasource=github-releases depName=pgbackrest/pgbackrest extractVersion=^release/(?<version>.*)$
-  default = "2.58"
+  default = "2.60.0"
 }
 
 function "pg_tags" {

@@ -13,7 +13,7 @@ variable "SUPERCRONIC_VERSION" {
 
 variable "SHOUTRRR_VERSION" {
   # renovate: datasource=github-releases depName=nicholas-fedor/shoutrrr
-  default = "v0.16.1"
+  default = "v0.24.0"
 }
 
 function "pg_tags" {

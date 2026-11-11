@@ -13,7 +13,7 @@ RUN apk add --no-cache wget tar curl jq
 RUN if [ "$TARGETARCH" = "amd64" ] || [ "$TARGETARCH" = "" ]; then SC_ARCH="amd64"; \
     elif [ "$TARGETARCH" = "arm64" ]; then SC_ARCH="arm64"; \
     else echo "Unsupported architecture: $TARGETARCH" && exit 1; fi \
-    && SC_SHA1=$(curl -s "https://api.github.com/repos/aptible/supercronic/releases/tags/${SUPERCRONIC_VERSION}" | jq -r '.body' | grep -A 1 "supercronic-linux-${SC_ARCH} \\\\" | grep SUPERCRONIC_SHA1SUM | awk -F'=' '{print $2}' | awk '{print $1}') \
+    && SC_SHA1=$(curl -fsSL -H "User-Agent: DockerBuild" "https://api.github.com/repos/aptible/supercronic/releases/tags/${SUPERCRONIC_VERSION}" | jq -r '.body' | grep -A 1 "SUPERCRONIC_URL=.*supercronic-linux-${SC_ARCH}" | grep SUPERCRONIC_SHA1SUM | awk -F'=' '{print $2}' | awk '{print $1}') \
     && if [ -z "$SC_SHA1" ]; then echo "Failed to scrape Supercronic SHA1SUM" && exit 1; fi \
     && wget -q -O /supercronic "https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC_VERSION}/supercronic-linux-${SC_ARCH}" \
     && echo "${SC_SHA1}  /supercronic" | sha1sum -c - \

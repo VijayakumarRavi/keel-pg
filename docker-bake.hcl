@@ -16,11 +16,6 @@ variable "SHOUTRRR_VERSION" {
   default = "v0.16.1"
 }
 
-variable "PGBACKREST_VERSION" {
-  # renovate: datasource=github-releases depName=pgbackrest/pgbackrest extractVersion=^release/(?<version>.*)$
-  default = "2.60.0"
-}
-
 function "pg_tags" {
   params = []
   result = [
@@ -51,7 +46,6 @@ target "image" {
     POSTGRES_TAG = "${tag}"
     SUPERCRONIC_VERSION = "${SUPERCRONIC_VERSION}"
     SHOUTRRR_VERSION = "${SHOUTRRR_VERSION}"
-    PGBACKREST_VERSION = "${PGBACKREST_VERSION}"
   }
 
   labels = {

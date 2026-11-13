@@ -75,8 +75,25 @@ rstest = "0.23"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg()'] }
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+must_use_candidate = "warn"
+manual_let_else = "warn"
+explicit_iter_loop = "warn"
+match_wildcard_for_single_variants = "warn"
 

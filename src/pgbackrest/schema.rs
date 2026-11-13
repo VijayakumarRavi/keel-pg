@@ -20,11 +20,13 @@ pub struct StanzaInfo {
 
 impl StanzaInfo {
     /// Returns `true` if the stanza has at least one usable backup.
+    #[must_use]
     pub fn has_backups(&self) -> bool {
         !self.backup.is_empty()
     }
 
     /// Returns the most recent backup, if any.
+    #[must_use]
     pub fn latest_backup(&self) -> Option<&BackupInfo> {
         self.backup.last()
     }
@@ -39,16 +41,19 @@ pub struct StanzaStatus {
 
 impl StanzaStatus {
     /// Status code 0 = ok; anything else is an error state.
+    #[must_use]
     pub fn is_ok(&self) -> bool {
         self.code == 0
     }
 
     /// Status code 5 = "no valid backups" (stanza exists but empty).
+    #[must_use]
     pub fn is_empty_stanza(&self) -> bool {
         self.code == 5
     }
 
     /// Status code 6 = "missing stanza path" (stanza never created).
+    #[must_use]
     pub fn is_missing(&self) -> bool {
         self.code == 6
     }
@@ -96,21 +101,25 @@ pub struct BackupTimestamp {
 
 impl BackupTimestamp {
     /// Wall-clock start time.
+    #[must_use]
     pub fn start_dt(&self) -> Option<DateTime<Utc>> {
         DateTime::from_timestamp(self.start, 0)
     }
 
     /// Wall-clock stop time.
+    #[must_use]
     pub fn stop_dt(&self) -> Option<DateTime<Utc>> {
         DateTime::from_timestamp(self.stop, 0)
     }
 
     /// Duration of the backup in seconds.
+    #[must_use]
     pub fn duration_secs(&self) -> i64 {
         self.stop - self.start
     }
 
     /// Age of the backup stop time relative to now (seconds since completed).
+    #[must_use]
     pub fn age_secs(&self) -> i64 {
         Utc::now().timestamp() - self.stop
     }

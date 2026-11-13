@@ -3,9 +3,218 @@
 //! All fields are read once at startup and stored in an immutable [`Config`].
 //! Nothing reads environment variables after `Config::from_env()` returns.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
+
+/// pgBackRest repository storage backend type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepoType {
+    /// Local POSIX filesystem directory (default).
+    #[default]
+    Posix,
+    /// Amazon S3 or S3-compatible object store (MinIO, Cloudflare R2, Ceph).
+    S3,
+    /// Google Cloud Storage.
+    Gcs,
+    /// Azure Blob Storage.
+    Azure,
+}
+
+impl RepoType {
+    /// Returns the static string representation of this repository type.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Posix => "posix",
+            Self::S3 => "s3",
+            Self::Gcs => "gcs",
+            Self::Azure => "azure",
+        }
+    }
+}
+
+impl std::fmt::Display for RepoType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl FromStr for RepoType {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "posix" | "local" => Ok(Self::Posix),
+            "s3" => Ok(Self::S3),
+            "gcs" => Ok(Self::Gcs),
+            "azure" => Ok(Self::Azure),
+            other => bail!(
+                "invalid PGBACKREST_REPO1_TYPE '{}', expected 'posix', 's3', 'gcs', or 'azure'",
+                other
+            ),
+        }
+    }
+}
+
+impl PartialEq<&str> for RepoType {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other || (matches!(self, Self::Posix) && *other == "local")
+    }
+}
+
+/// pgBackRest repository encryption cipher type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CipherType {
+    /// No repository encryption (default).
+    #[default]
+    None,
+    /// AES-256-CBC encryption.
+    Aes256Cbc,
+}
+
+impl CipherType {
+    /// Returns the static string representation of this cipher type.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Aes256Cbc => "aes-256-cbc",
+        }
+    }
+}
+
+impl std::fmt::Display for CipherType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl FromStr for CipherType {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "aes-256-cbc" => Ok(Self::Aes256Cbc),
+            other => bail!(
+                "invalid PGBACKREST_REPO1_CIPHER_TYPE '{}', expected 'none' or 'aes-256-cbc'",
+                other
+            ),
+        }
+    }
+}
+
+impl PartialEq<&str> for CipherType {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+/// S3 URI addressing style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum S3UriStyle {
+    /// Virtual-hosted-style addressing (e.g. `bucket.s3.amazonaws.com`).
+    #[default]
+    Host,
+    /// Path-style addressing (e.g. `s3.amazonaws.com/bucket` for MinIO/Ceph).
+    Path,
+}
+
+impl S3UriStyle {
+    /// Returns the static string representation of this URI style.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Path => "path",
+        }
+    }
+}
+
+impl std::fmt::Display for S3UriStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl FromStr for S3UriStyle {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "host" => Ok(Self::Host),
+            "path" => Ok(Self::Path),
+            other => bail!(
+                "invalid PGBACKREST_REPO1_S3_URI_STYLE '{}', expected 'host' or 'path'",
+                other
+            ),
+        }
+    }
+}
+
+impl PartialEq<&str> for S3UriStyle {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+/// Point-in-time recovery target mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RestoreType {
+    /// Point-in-time recovery to a specific timestamp (default).
+    #[default]
+    Time,
+    /// Point-in-time recovery to a specific log sequence number (LSN).
+    Lsn,
+    /// Point-in-time recovery to a named backup set label.
+    Name,
+    /// Restore to the immediate end of the backup without replaying WALs.
+    Immediate,
+}
+
+impl RestoreType {
+    /// Returns the static string representation of this restore type.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Time => "time",
+            Self::Lsn => "lsn",
+            Self::Name => "name",
+            Self::Immediate => "immediate",
+        }
+    }
+}
+
+impl std::fmt::Display for RestoreType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl FromStr for RestoreType {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "time" => Ok(Self::Time),
+            "lsn" => Ok(Self::Lsn),
+            "name" => Ok(Self::Name),
+            "immediate" => Ok(Self::Immediate),
+            other => bail!(
+                "invalid PGBACKREST_RESTORE_TYPE '{}', expected 'time', 'lsn', 'name', or 'immediate'",
+                other
+            ),
+        }
+    }
+}
+
+impl PartialEq<&str> for RestoreType {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
 
 /// Top-level operator configuration, derived entirely from the environment.
 #[derive(Clone)]
@@ -28,13 +237,13 @@ pub struct Config {
     /// Stanza name to use for backup/restore (default: `production`).
     pub pgbackrest_stanza: String,
     /// Repository type (`posix`, `s3`, `gcs`, `azure`; default: `posix`).
-    pub pgbackrest_repo1_type: String,
+    pub pgbackrest_repo1_type: RepoType,
     /// Repository path (resolved by pgBackRest itself).
     pub pgbackrest_repo1_path: String,
     /// Encryption passphrase (None → no encryption).
     pub pgbackrest_repo1_cipher_pass: Option<String>,
     /// Cipher type (default: `aes-256-cbc` when cipher_pass is set, else `none`).
-    pub pgbackrest_repo1_cipher_type: String,
+    pub pgbackrest_repo1_cipher_type: CipherType,
     /// Number of full backups to retain (default: 2).
     pub pgbackrest_repo1_retention_full: u32,
     /// Number of archive segments to retain (default: 2).
@@ -44,7 +253,7 @@ pub struct Config {
     /// Optional Point-In-Time Recovery target (timestamp, LSN, or backup name).
     pub pgbackrest_restore_target: Option<String>,
     /// Optional restore type (`time`, `lsn`, `name`, `immediate`; default: `time`).
-    pub pgbackrest_restore_type: Option<String>,
+    pub pgbackrest_restore_type: Option<RestoreType>,
 
     // ── Cloud Object Storage (S3 / MinIO / R2) ────────────────────────────────
     /// S3 bucket name.
@@ -60,7 +269,7 @@ pub struct Config {
     /// S3 session token / AWS_SESSION_TOKEN (optional).
     pub pgbackrest_repo1_s3_token: Option<String>,
     /// S3 URI style (`host` or `path`).
-    pub pgbackrest_repo1_s3_uri_style: Option<String>,
+    pub pgbackrest_repo1_s3_uri_style: Option<S3UriStyle>,
     /// S3 verify TLS (`y` or `n`).
     pub pgbackrest_repo1_s3_verify_tls: Option<String>,
 
@@ -195,8 +404,10 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/var/lib/pgbackrest"));
 
-        let pgbackrest_repo1_type =
-            std::env::var("PGBACKREST_REPO1_TYPE").unwrap_or_else(|_| "posix".into());
+        let pgbackrest_repo1_type = match std::env::var("PGBACKREST_REPO1_TYPE") {
+            Ok(val) => val.parse::<RepoType>()?,
+            Err(_) => RepoType::Posix,
+        };
 
         let pgbackrest_repo1_path = std::env::var("PGBACKREST_REPO1_PATH")
             .unwrap_or_else(|_| pgback_data.to_string_lossy().into_owned());
@@ -213,14 +424,16 @@ impl Config {
                     })
             });
 
-        let pgbackrest_repo1_cipher_type = std::env::var("PGBACKREST_REPO1_CIPHER_TYPE")
-            .unwrap_or_else(|_| {
+        let pgbackrest_repo1_cipher_type = match std::env::var("PGBACKREST_REPO1_CIPHER_TYPE") {
+            Ok(val) => val.parse::<CipherType>()?,
+            Err(_) => {
                 if pgbackrest_repo1_cipher_pass.is_some() {
-                    "aes-256-cbc".into()
+                    CipherType::Aes256Cbc
                 } else {
-                    "none".into()
+                    CipherType::None
                 }
-            });
+            }
+        };
 
         let pgbackrest_repo1_retention_full = std::env::var("PGBACKREST_REPO1_RETENTION_FULL")
             .unwrap_or_else(|_| "2".into())
@@ -270,7 +483,10 @@ impl Config {
             .or_else(|_| std::env::var("AWS_SESSION_TOKEN"))
             .ok();
 
-        let pgbackrest_repo1_s3_uri_style = std::env::var("PGBACKREST_REPO1_S3_URI_STYLE").ok();
+        let pgbackrest_repo1_s3_uri_style = std::env::var("PGBACKREST_REPO1_S3_URI_STYLE")
+            .ok()
+            .map(|s| s.parse::<S3UriStyle>())
+            .transpose()?;
 
         let pgbackrest_repo1_s3_verify_tls = std::env::var("PGBACKREST_REPO1_S3_VERIFY_TLS").ok();
 
@@ -283,6 +499,11 @@ impl Config {
             .unwrap_or_else(|_| "2000".into())
             .parse::<u64>()
             .context("PG_READINESS_POLL_INTERVAL_MS must be a positive integer")?;
+
+        let pgbackrest_restore_type = std::env::var("PGBACKREST_RESTORE_TYPE")
+            .ok()
+            .map(|s| s.parse::<RestoreType>())
+            .transpose()?;
 
         Ok(Config {
             pgdata,
@@ -312,7 +533,7 @@ impl Config {
             pgbackrest_repo1_retention_archive,
             pgbackrest_repo1_retention_diff,
             pgbackrest_restore_target: std::env::var("PGBACKREST_RESTORE_TARGET").ok(),
-            pgbackrest_restore_type: std::env::var("PGBACKREST_RESTORE_TYPE").ok(),
+            pgbackrest_restore_type,
             pgbackrest_repo1_s3_bucket,
             pgbackrest_repo1_s3_endpoint,
             pgbackrest_repo1_s3_region,
@@ -337,23 +558,26 @@ impl Config {
         })
     }
 
-    /// Returns the parsed `RestoreTarget` for pgBackRest restore operations.
+    /// Returns the parsed [`RestoreTarget`](crate::pgbackrest::client::RestoreTarget)
+    /// for pgBackRest restore operations.
+    #[must_use]
     pub fn restore_target(&self) -> Option<crate::pgbackrest::client::RestoreTarget> {
-        let rtype = self.pgbackrest_restore_type.as_deref().unwrap_or("time");
-        if rtype == "immediate" {
+        let rtype = self.pgbackrest_restore_type.unwrap_or_default();
+        if rtype == RestoreType::Immediate {
             return Some(crate::pgbackrest::client::RestoreTarget::Immediate);
         }
         if let Some(ref target) = self.pgbackrest_restore_target {
             match rtype {
-                "name" => Some(crate::pgbackrest::client::RestoreTarget::Name(
+                RestoreType::Name => Some(crate::pgbackrest::client::RestoreTarget::Name(
                     target.clone(),
                 )),
-                "lsn" => Some(crate::pgbackrest::client::RestoreTarget::Lsn(
+                RestoreType::Lsn => Some(crate::pgbackrest::client::RestoreTarget::Lsn(
                     target.clone(),
                 )),
-                _ => Some(crate::pgbackrest::client::RestoreTarget::Time(
+                RestoreType::Time => Some(crate::pgbackrest::client::RestoreTarget::Time(
                     target.clone(),
                 )),
+                RestoreType::Immediate => Some(crate::pgbackrest::client::RestoreTarget::Immediate),
             }
         } else {
             None

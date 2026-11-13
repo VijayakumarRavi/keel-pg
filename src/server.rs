@@ -161,6 +161,10 @@ struct AppState {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Start the HTTP server. Returns when `shutdown` fires.
+///
+/// # Errors
+/// Returns an error if the TCP listener cannot bind to `config.listen_addr`
+/// or if an unrecoverable server I/O error occurs.
 pub async fn serve(
     config: ServerConfig,
     preflight_done: Arc<AtomicBool>,
@@ -199,7 +203,7 @@ pub async fn serve(
             }
         })
         .await
-        .map_err(|e| anyhow::anyhow!("HTTP server error: {}", e))
+        .map_err(|e| anyhow::anyhow!("http server error: {}", e))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

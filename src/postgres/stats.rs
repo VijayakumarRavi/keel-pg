@@ -18,6 +18,9 @@ pub struct ArchiverStats {
 }
 
 /// Open a temporary connection, query `pg_stat_archiver`, then close.
+///
+/// # Errors
+/// Returns an error if the connection or SQL query fails.
 #[instrument(fields(host, port, user, database))]
 pub async fn archiver_stats(
     host: &str,
@@ -50,6 +53,9 @@ pub async fn archiver_stats(
 }
 
 /// Returns `true` if PostgreSQL is in recovery (standby) mode.
+///
+/// # Errors
+/// Returns an error if the connection or SQL query fails.
 pub async fn is_in_recovery(
     host: &str,
     port: u16,
@@ -66,6 +72,9 @@ pub async fn is_in_recovery(
 }
 
 /// Query the number of active client connections to PostgreSQL.
+///
+/// # Errors
+/// Returns an error if the connection or SQL query fails.
 pub async fn active_connections(
     host: &str,
     port: u16,
@@ -85,6 +94,7 @@ pub async fn active_connections(
 }
 
 /// Resolve Unix domain socket path if available, or fall back to the provided host string.
+#[must_use]
 pub fn resolve_socket_or_host(host: &str, port: u16) -> String {
     if host.starts_with('/') {
         return host.to_string();
@@ -126,7 +136,7 @@ async fn connect(
     // Drive the connection in the background.
     tokio::spawn(async move {
         if let Err(e) = connection.await {
-            debug!("postgres connection closed: {}", e);
+            debug!(error = %e, "postgres connection closed");
         }
     });
 

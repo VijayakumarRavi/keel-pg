@@ -61,6 +61,7 @@ pub struct CronEntry {
 
 impl CronEntry {
     /// Convenience helper returning the backup type if this is a backup entry.
+    #[must_use]
     pub fn backup_type(&self) -> Option<&BackupType> {
         match &self.action {
             CronAction::Backup(bt) => Some(bt),
@@ -73,6 +74,9 @@ impl CronEntry {
 ///
 /// Lines that are blank, start with `#`, or contain commands we don't
 /// recognise are silently skipped.
+///
+/// # Errors
+/// Returns an error if `path` cannot be read from the filesystem.
 pub fn parse_cronfile(path: &Path) -> Result<Vec<CronEntry>> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read cronfile {}", path.display()))?;
@@ -247,16 +251,13 @@ async fn build_scheduler(
             let lock = job_lock.clone();
 
             Box::pin(async move {
-                let _guard = match lock.try_lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        warn!(
-                            action = %act,
-                            stanza = %stanza,
-                            "another backup or verify operation is currently in progress — skipping scheduled run"
-                        );
-                        return;
-                    }
+                let Ok(_guard) = lock.try_lock() else {
+                    warn!(
+                        action = %act,
+                        stanza = %stanza,
+                        "another backup or verify operation is currently in progress — skipping scheduled run"
+                    );
+                    return;
                 };
 
                 match act {

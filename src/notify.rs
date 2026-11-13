@@ -17,6 +17,7 @@ use crate::pgbackrest::client::BackupResult;
 use crate::pgbackrest::schema::BackupType;
 
 /// Format raw byte count into a human-readable string (KiB, MiB, GiB).
+#[must_use]
 pub fn format_bytes(bytes: i64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -35,6 +36,9 @@ pub fn format_bytes(bytes: i64) -> String {
 }
 
 /// Send a backup-success notification.
+///
+/// # Errors
+/// Returns an error if all notification delivery attempts fail.
 pub async fn send_success(
     urls: &str,
     instance_name: &str,
@@ -60,6 +64,9 @@ pub async fn send_success(
 }
 
 /// Send a backup-failure notification.
+///
+/// # Errors
+/// Returns an error if all notification delivery attempts fail.
 pub async fn send_failure(
     urls: &str,
     instance_name: &str,
@@ -77,6 +84,9 @@ pub async fn send_failure(
 }
 
 /// Send a verification-success notification.
+///
+/// # Errors
+/// Returns an error if all notification delivery attempts fail.
 pub async fn send_verify_success(
     urls: &str,
     instance_name: &str,
@@ -93,6 +103,9 @@ pub async fn send_verify_success(
 }
 
 /// Send a verification-failure notification.
+///
+/// # Errors
+/// Returns an error if all notification delivery attempts fail.
 pub async fn send_verify_failure(
     urls: &str,
     instance_name: &str,

@@ -43,7 +43,10 @@ pub enum RestoreTarget {
 /// Query `pgbackrest info --output=json` and return the parsed stanza list.
 ///
 /// Returns `Ok(vec![])` when the repository is empty / no stanzas have been
-/// created yet.  Returns `Err` only on subprocess failure or JSON parse error.
+/// created yet.
+///
+/// # Errors
+/// Returns an error if the pgBackRest subprocess exits non-zero or emits invalid JSON.
 #[instrument(fields(stanza))]
 pub async fn info(stanza: Option<&str>) -> Result<Vec<StanzaInfo>> {
     let mut args = vec!["info", "--output=json"];
@@ -71,6 +74,9 @@ pub async fn info(stanza: Option<&str>) -> Result<Vec<StanzaInfo>> {
 }
 
 /// Create a stanza (`pgbackrest stanza-create`).
+///
+/// # Errors
+/// Returns an error if `pgbackrest stanza-create` fails.
 #[instrument(fields(stanza))]
 pub async fn stanza_create(stanza: &str) -> Result<()> {
     let stanza_flag = format!("--stanza={}", stanza);
@@ -86,6 +92,9 @@ pub async fn stanza_create(stanza: &str) -> Result<()> {
 }
 
 /// Run a backup of the given type.
+///
+/// # Errors
+/// Returns an error if the backup command exits with a non-zero exit code.
 #[instrument(fields(stanza, backup_type = %backup_type))]
 pub async fn backup(stanza: &str, backup_type: BackupType) -> Result<BackupResult> {
     let start = std::time::Instant::now();
@@ -131,6 +140,9 @@ pub async fn backup(stanza: &str, backup_type: BackupType) -> Result<BackupResul
 ///
 /// Uses `--delta` by default so pgBackRest can diff against any partially
 /// written `$PGDATA` files rather than blindly overwriting.
+///
+/// # Errors
+/// Returns an error if the pgBackRest restore command fails.
 #[instrument(fields(stanza, delta, ?target))]
 pub async fn restore(stanza: &str, delta: bool, target: Option<RestoreTarget>) -> Result<()> {
     let stanza_flag = format!("--stanza={}", stanza);
@@ -179,6 +191,9 @@ pub async fn restore(stanza: &str, delta: bool, target: Option<RestoreTarget>) -
 }
 
 /// Run `pgbackrest check` to verify WAL archiving is working.
+///
+/// # Errors
+/// Returns an error if WAL archiving verification fails.
 #[instrument(fields(stanza))]
 pub async fn check(stanza: &str) -> Result<()> {
     let stanza_flag = format!("--stanza={}", stanza);
@@ -194,6 +209,9 @@ pub async fn check(stanza: &str) -> Result<()> {
 }
 
 /// Run `pgbackrest verify` to validate backup set integrity.
+///
+/// # Errors
+/// Returns an error if backup checksums or repository files fail verification.
 #[instrument(fields(stanza))]
 pub async fn verify(stanza: &str) -> Result<()> {
     let stanza_flag = format!("--stanza={}", stanza);

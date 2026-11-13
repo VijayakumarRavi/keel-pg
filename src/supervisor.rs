@@ -31,6 +31,9 @@ pub struct PostgresHandle {
 ///
 /// Arguments are forwarded verbatim — the first element should be `"postgres"`
 /// (or a postgres flag like `"-c"`).
+///
+/// # Errors
+/// Returns an error if the subprocess cannot be spawned or lacks a valid PID.
 pub async fn spawn_postgres(args: &[String]) -> Result<PostgresHandle> {
     let mut cmd = Command::new("/usr/local/bin/docker-entrypoint.sh");
     cmd.args(args);
@@ -55,6 +58,9 @@ pub async fn spawn_postgres(args: &[String]) -> Result<PostgresHandle> {
 /// replacement so the upstream `docker-entrypoint.sh` takes over as PID 1.
 ///
 /// This function does **not** return on success.
+///
+/// # Errors
+/// Returns an error if the entrypoint path is invalid or the `execv` syscall fails.
 pub fn exec_passthrough(args: &[String]) -> Result<std::convert::Infallible> {
     use std::ffi::CString;
 
@@ -81,6 +87,9 @@ pub fn exec_passthrough(args: &[String]) -> Result<std::convert::Infallible> {
 ///
 /// `shutdown_tx` is a channel that callers can use to trigger a graceful
 /// shutdown of background tasks (scheduler, HTTP server) when postgres exits.
+///
+/// # Errors
+/// Returns an error if registering OS signal listeners fails.
 pub async fn supervise(
     mut handle: PostgresHandle,
     shutdown_tx: watch::Sender<bool>,

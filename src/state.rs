@@ -43,6 +43,7 @@ pub enum ContainerState {
 
 impl ContainerState {
     /// True iff the state permits PostgreSQL to start.
+    #[must_use]
     pub fn can_start_postgres(&self) -> bool {
         matches!(
             self,
@@ -79,7 +80,7 @@ impl std::fmt::Display for ContainerState {
 /// "dangerous" states (`WrongStanza`, `RepoFailed`) are returned as `Ok`
 /// variants so the caller can emit a structured log and exit with an
 /// appropriate code.
-pub async fn detect(pgdata: &Path, stanza: &str) -> Result<ContainerState> {
+pub async fn detect(pgdata: &Path, repo_path: &Path, stanza: &str) -> Result<ContainerState> {
     // 1. Is $PGDATA non-empty?
     if is_non_empty(pgdata)? {
         info!(path = %pgdata.display(), "PGDATA is non-empty — passing through");
@@ -110,10 +111,7 @@ pub async fn detect(pgdata: &Path, stanza: &str) -> Result<ContainerState> {
 
     // In a posix repository, check disk for any foreign stanza directories containing backup.info
     // that may not have been listed in pgbackrest.conf.
-    let repo_path = std::env::var("PGBACKREST_REPO1_PATH")
-        .or_else(|_| std::env::var("PGBACK_DATA"))
-        .unwrap_or_else(|_| "/var/lib/pgbackrest".into());
-    let backup_dir = Path::new(&repo_path).join("backup");
+    let backup_dir = repo_path.join("backup");
     if let Ok(entries) = std::fs::read_dir(&backup_dir) {
         for entry in entries.flatten() {
             if let Ok(file_type) = entry.file_type() {
@@ -166,6 +164,10 @@ pub async fn detect(pgdata: &Path, stanza: &str) -> Result<ContainerState> {
 ///
 /// For actionable states, this function just logs and returns.  Callers
 /// perform the actual work (restore, init) after calling this.
+///
+/// # Errors
+/// Returns an error on safety-violating conditions (`EmptyWrongStanza`, `EmptyRepoFailed`)
+/// to trigger immediate crash looping and prevent data loss.
 pub fn decide(state: &ContainerState) -> Result<()> {
     match state {
         ContainerState::DataPresent => {
@@ -206,14 +208,27 @@ pub fn decide(state: &ContainerState) -> Result<()> {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns `true` if `dir` exists and contains at least one entry.
+/// Returns `true` if `dir` exists and contains at least one non-system, non-dot entry.
+///
+/// Filesystem mount artifacts such as `lost+found` (common on ext4/xfs mounts)
+/// and dotfiles (`.DS_Store`, `.snapshot`, etc.) are ignored so that newly mounted
+/// persistent volumes are correctly recognized as empty clusters.
 fn is_non_empty(dir: &Path) -> Result<bool> {
     if !dir.exists() {
         return Ok(false);
     }
-    let mut entries = std::fs::read_dir(dir)
+    let entries = std::fs::read_dir(dir)
         .with_context(|| format!("cannot read directory {}", dir.display()))?;
-    Ok(entries.next().is_some())
+    for entry in entries {
+        let entry = entry.with_context(|| format!("cannot read entry in {}", dir.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "lost+found" || name_str.starts_with('.') {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -225,6 +240,18 @@ mod tests {
     fn test_non_empty_dir() {
         let tmp = TempDir::new().unwrap();
         // Write a file into the temp dir.
+        std::fs::write(tmp.path().join("PG_VERSION"), "16").unwrap();
+        assert!(is_non_empty(tmp.path()).unwrap());
+    }
+
+    #[test]
+    fn test_dir_with_lost_and_found_and_dotfiles_is_considered_empty() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("lost+found")).unwrap();
+        std::fs::write(tmp.path().join(".DS_Store"), "").unwrap();
+        assert!(!is_non_empty(tmp.path()).unwrap());
+
+        // When a real cluster file is written, it is recognized as non-empty.
         std::fs::write(tmp.path().join("PG_VERSION"), "16").unwrap();
         assert!(is_non_empty(tmp.path()).unwrap());
     }

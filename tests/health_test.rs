@@ -137,9 +137,8 @@ fn curl_get(name: &str, port: u16, path: &str) -> (u16, String) {
         .args(["-s", "-o", "-", "-w", "\n%{http_code}", &url])
         .output();
 
-    let out = match out {
-        Ok(o) => o,
-        Err(_) => return (0, String::new()),
+    let Ok(out) = out else {
+        return (0, String::new());
     };
 
     let combined = String::from_utf8_lossy(&out.stdout).into_owned();

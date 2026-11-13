@@ -15,6 +15,9 @@ use anyhow::{bail, Context, Result};
 /// Wait until PostgreSQL accepts connections, or return an error on timeout.
 ///
 /// Polls every `poll_interval`, and returns an error if `timeout` elapses.
+///
+/// # Errors
+/// Returns an error if PostgreSQL does not become ready within `timeout`.
 pub async fn wait_for_ready(
     host: &str,
     port: u16,
@@ -81,7 +84,9 @@ pub async fn probe_once(host: &str, port: u16, user: &str) -> Result<bool> {
 /// Query probe: connects to PostgreSQL via TCP or Unix domain socket and executes `SELECT 1;`.
 ///
 /// Returns `Ok(())` if PostgreSQL is actively accepting queries.
-/// Returns `Err` if connection fails, query fails, or the operation times out.
+///
+/// # Errors
+/// Returns an error if the connection fails, `SELECT 1;` fails, or `timeout` expires.
 pub async fn query_probe(
     host: &str,
     port: u16,
@@ -111,7 +116,7 @@ pub async fn query_probe(
 
         tokio::spawn(async move {
             if let Err(e) = connection.await {
-                debug!("postgres query probe connection closed: {}", e);
+                debug!(error = %e, "postgres query probe connection closed");
             }
         });
 
@@ -123,7 +128,7 @@ pub async fn query_probe(
         Ok::<(), anyhow::Error>(())
     })
     .await
-    .map_err(|_| anyhow::anyhow!("PostgreSQL query probe timed out after {:?}", timeout))?
+    .map_err(|_| anyhow::anyhow!("postgresql query probe timed out after {:?}", timeout))?
 }
 
 #[cfg(test)]

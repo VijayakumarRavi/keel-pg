@@ -32,7 +32,7 @@ use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use autopgbackrest::config::Config;
+use autopgbackrest::config::{Config, RepoType};
 use autopgbackrest::notify;
 use autopgbackrest::pgbackrest::client as pgbr;
 use autopgbackrest::pgbackrest::schema::BackupType;
@@ -96,9 +96,13 @@ async fn run() -> Result<()> {
     generate_ssl_cert(&cfg)?;
 
     // ── 6. Pre-flight state machine ──────────────────────────────────────────
-    let container_state = state::detect(&cfg.pgdata, &cfg.pgbackrest_stanza)
-        .await
-        .context("state detection failed")?;
+    let container_state = state::detect(
+        &cfg.pgdata,
+        std::path::Path::new(&cfg.pgbackrest_repo1_path),
+        &cfg.pgbackrest_stanza,
+    )
+    .await
+    .context("state detection failed")?;
 
     info!(state = %container_state, "pre-flight state detected");
     state::decide(&container_state)?; // crashes on safety-violating states
@@ -539,7 +543,7 @@ fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
     };
 
     let mut s3_lines = String::new();
-    if cfg.pgbackrest_repo1_type == "s3" {
+    if cfg.pgbackrest_repo1_type == RepoType::S3 {
         if let Some(ref bucket) = cfg.pgbackrest_repo1_s3_bucket {
             s3_lines.push_str(&format!("repo1-s3-bucket={}\n", bucket));
         }

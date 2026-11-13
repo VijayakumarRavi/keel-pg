@@ -1,0 +1,67 @@
+---
+name: Rust CI
+
+on:
+  pull_request:
+    branches: ['master']
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.forgejo/workflows/ci.yaml'
+  push:
+    branches: ['master']
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.forgejo/workflows/ci.yaml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ forgejo.workflow }}-${{ forgejo.event.number || forgejo.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-check:
+    name: Rust (Format, Lint, Test)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install system dependencies (OpenSSL & pkg-config)
+        run: |
+          if command -v sudo >/dev/null 2>&1; then
+            sudo apt-get update && \
+              sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+          else
+            apt-get update && \
+              apt-get install -y --no-install-recommends pkg-config libssl-dev
+          fi
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Enable Rust caching
+        uses: Swatinem/rust-cache@v2
+        continue-on-error: true
+
+      - name: Verify Code Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy Linter
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Native Test Suite
+        run: |
+          cargo test --lib \
+            --test config_test \
+            --test schema_test \
+            --test scheduler_test \
+            --test state_machine_test

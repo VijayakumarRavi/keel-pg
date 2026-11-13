@@ -6,16 +6,6 @@ variable "SOURCE" {
   default = "https://git.vjlab.dev/vijay/autopgbackrest"
 }
 
-variable "SUPERCRONIC_VERSION" {
-  # renovate: datasource=github-releases depName=aptible/supercronic
-  default = "v0.2.51"
-}
-
-variable "SHOUTRRR_VERSION" {
-  # renovate: datasource=github-releases depName=nicholas-fedor/shoutrrr
-  default = "v0.24.0"
-}
-
 function "pg_tags" {
   params = []
   result = [
@@ -44,8 +34,6 @@ target "image" {
   }
   args = {
     POSTGRES_TAG = "${tag}"
-    SUPERCRONIC_VERSION = "${SUPERCRONIC_VERSION}"
-    SHOUTRRR_VERSION = "${SHOUTRRR_VERSION}"
   }
 
   labels = {

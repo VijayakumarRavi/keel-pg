@@ -6,7 +6,9 @@ on:
     paths:
       - Dockerfile
       - docker-bake.hcl
-      - entrypoint.sh
+      - Cargo.toml
+      - Cargo.lock
+      - 'src/**'
   workflow_dispatch:
 
 jobs:

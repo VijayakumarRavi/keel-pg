@@ -1,0 +1,497 @@
+//! Configuration: parsed from environment variables at startup.
+//!
+//! All fields are read once at startup and stored in an immutable [`Config`].
+//! Nothing reads environment variables after `Config::from_env()` returns.
+
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Top-level operator configuration, derived entirely from the environment.
+#[derive(Clone)]
+pub struct Config {
+    // ── PostgreSQL ────────────────────────────────────────────────────────────
+    /// Directory that holds the live PostgreSQL cluster (`$PGDATA`).
+    pub pgdata: PathBuf,
+    /// TCP port PostgreSQL listens on (default: 5432).
+    pub pgport: u16,
+    /// Superuser name used for health checks (default: `postgres`).
+    pub pguser: String,
+    /// Superuser password (optional — may be absent for trust/peer auth).
+    pub pgpassword: Option<String>,
+    /// Default database name (default: same as `pguser`).
+    pub pgdatabase: String,
+
+    // ── pgBackRest ────────────────────────────────────────────────────────────
+    /// Root directory of the pgBackRest repository (default: `/var/lib/pgbackrest`).
+    pub pgback_data: PathBuf,
+    /// Stanza name to use for backup/restore (default: `production`).
+    pub pgbackrest_stanza: String,
+    /// Repository type (`posix`, `s3`, `gcs`, `azure`; default: `posix`).
+    pub pgbackrest_repo1_type: String,
+    /// Repository path (resolved by pgBackRest itself).
+    pub pgbackrest_repo1_path: String,
+    /// Encryption passphrase (None → no encryption).
+    pub pgbackrest_repo1_cipher_pass: Option<String>,
+    /// Cipher type (default: `aes-256-cbc` when cipher_pass is set, else `none`).
+    pub pgbackrest_repo1_cipher_type: String,
+    /// Number of full backups to retain (default: 2).
+    pub pgbackrest_repo1_retention_full: u32,
+    /// Number of archive segments to retain (default: 2).
+    pub pgbackrest_repo1_retention_archive: u32,
+    /// Number of differential backups to retain (optional).
+    pub pgbackrest_repo1_retention_diff: Option<u32>,
+    /// Optional Point-In-Time Recovery target (timestamp, LSN, or backup name).
+    pub pgbackrest_restore_target: Option<String>,
+    /// Optional restore type (`time`, `lsn`, `name`, `immediate`; default: `time`).
+    pub pgbackrest_restore_type: Option<String>,
+
+    // ── Cloud Object Storage (S3 / MinIO / R2) ────────────────────────────────
+    /// S3 bucket name.
+    pub pgbackrest_repo1_s3_bucket: Option<String>,
+    /// S3 endpoint hostname (e.g. `s3.amazonaws.com` or MinIO host).
+    pub pgbackrest_repo1_s3_endpoint: Option<String>,
+    /// S3 region (e.g. `us-east-1`).
+    pub pgbackrest_repo1_s3_region: Option<String>,
+    /// S3 access key / AWS_ACCESS_KEY_ID.
+    pub pgbackrest_repo1_s3_key: Option<String>,
+    /// S3 secret access key / AWS_SECRET_ACCESS_KEY.
+    pub pgbackrest_repo1_s3_key_secret: Option<String>,
+    /// S3 session token / AWS_SESSION_TOKEN (optional).
+    pub pgbackrest_repo1_s3_token: Option<String>,
+    /// S3 URI style (`host` or `path`).
+    pub pgbackrest_repo1_s3_uri_style: Option<String>,
+    /// S3 verify TLS (`y` or `n`).
+    pub pgbackrest_repo1_s3_verify_tls: Option<String>,
+
+    // ── Scheduler ────────────────────────────────────────────────────────────
+    /// Path to the crontab file (default: `/etc/pgbackrest/cronjob`).
+    pub cronfile: PathBuf,
+
+    // ── Notifications ─────────────────────────────────────────────────────────
+    /// Shoutrrr-compatible URL for push notifications (optional).
+    pub notification_url: Option<String>,
+    /// Human-readable instance label used in notification messages.
+    pub instance_name: String,
+    /// How many times to retry a failed notification HTTP POST.
+    pub notification_retries: u32,
+
+    // ── HTTP server ───────────────────────────────────────────────────────────
+    /// Bind address for the /healthz + /metrics server (default: `0.0.0.0:9000`).
+    pub http_listen_addr: String,
+
+    // ── Timeouts / tuning ────────────────────────────────────────────────────
+    /// How long to wait for PostgreSQL to become ready after starting it.
+    pub pg_readiness_timeout: Duration,
+    /// Polling interval while waiting for PostgreSQL.
+    pub pg_readiness_poll_interval: Duration,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("pgdata", &self.pgdata)
+            .field("pgport", &self.pgport)
+            .field("pguser", &self.pguser)
+            .field("pgpassword", &self.pgpassword.as_ref().map(|_| "********"))
+            .field("pgdatabase", &self.pgdatabase)
+            .field("pgback_data", &self.pgback_data)
+            .field("pgbackrest_stanza", &self.pgbackrest_stanza)
+            .field("pgbackrest_repo1_type", &self.pgbackrest_repo1_type)
+            .field("pgbackrest_repo1_path", &self.pgbackrest_repo1_path)
+            .field(
+                "pgbackrest_repo1_cipher_pass",
+                &self
+                    .pgbackrest_repo1_cipher_pass
+                    .as_ref()
+                    .map(|_| "********"),
+            )
+            .field(
+                "pgbackrest_repo1_cipher_type",
+                &self.pgbackrest_repo1_cipher_type,
+            )
+            .field(
+                "pgbackrest_repo1_retention_full",
+                &self.pgbackrest_repo1_retention_full,
+            )
+            .field(
+                "pgbackrest_repo1_retention_archive",
+                &self.pgbackrest_repo1_retention_archive,
+            )
+            .field(
+                "pgbackrest_repo1_retention_diff",
+                &self.pgbackrest_repo1_retention_diff,
+            )
+            .field("pgbackrest_restore_target", &self.pgbackrest_restore_target)
+            .field("pgbackrest_restore_type", &self.pgbackrest_restore_type)
+            .field(
+                "pgbackrest_repo1_s3_bucket",
+                &self.pgbackrest_repo1_s3_bucket,
+            )
+            .field(
+                "pgbackrest_repo1_s3_endpoint",
+                &self.pgbackrest_repo1_s3_endpoint,
+            )
+            .field(
+                "pgbackrest_repo1_s3_region",
+                &self.pgbackrest_repo1_s3_region,
+            )
+            .field("pgbackrest_repo1_s3_key", &self.pgbackrest_repo1_s3_key)
+            .field(
+                "pgbackrest_repo1_s3_key_secret",
+                &self
+                    .pgbackrest_repo1_s3_key_secret
+                    .as_ref()
+                    .map(|_| "********"),
+            )
+            .field(
+                "pgbackrest_repo1_s3_token",
+                &self.pgbackrest_repo1_s3_token.as_ref().map(|_| "********"),
+            )
+            .field(
+                "pgbackrest_repo1_s3_uri_style",
+                &self.pgbackrest_repo1_s3_uri_style,
+            )
+            .field(
+                "pgbackrest_repo1_s3_verify_tls",
+                &self.pgbackrest_repo1_s3_verify_tls,
+            )
+            .field("cronfile", &self.cronfile)
+            .field(
+                "notification_url",
+                &self
+                    .notification_url
+                    .as_ref()
+                    .map(|u| mercurio::redact_url(u)),
+            )
+            .field("instance_name", &self.instance_name)
+            .field("notification_retries", &self.notification_retries)
+            .field("http_listen_addr", &self.http_listen_addr)
+            .field("pg_readiness_timeout", &self.pg_readiness_timeout)
+            .field(
+                "pg_readiness_poll_interval",
+                &self.pg_readiness_poll_interval,
+            )
+            .finish()
+    }
+}
+
+impl Config {
+    /// Parse configuration from the process environment.
+    ///
+    /// Returns an error if any mandatory variable is missing or malformed.
+    pub fn from_env() -> Result<Self> {
+        let pguser = std::env::var("POSTGRES_USER")
+            .or_else(|_| std::env::var("PGUSER"))
+            .unwrap_or_else(|_| "postgres".into());
+
+        let pgdatabase = std::env::var("POSTGRES_DB").unwrap_or_else(|_| pguser.clone());
+
+        let pgdata = std::env::var("PGDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/var/lib/postgresql/data"));
+
+        let pgback_data = std::env::var("PGBACK_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/var/lib/pgbackrest"));
+
+        let pgbackrest_repo1_type =
+            std::env::var("PGBACKREST_REPO1_TYPE").unwrap_or_else(|_| "posix".into());
+
+        let pgbackrest_repo1_path = std::env::var("PGBACKREST_REPO1_PATH")
+            .unwrap_or_else(|_| pgback_data.to_string_lossy().into_owned());
+
+        let pgbackrest_repo1_cipher_pass = std::env::var("PGBACKREST_REPO1_CIPHER_PASS")
+            .ok()
+            .or_else(|| {
+                std::env::var("PGBACKREST_REPO1_CIPHER_PASS_FILE")
+                    .ok()
+                    .and_then(|path| {
+                        std::fs::read_to_string(path)
+                            .ok()
+                            .map(|s| s.trim_end().to_string())
+                    })
+            });
+
+        let pgbackrest_repo1_cipher_type = std::env::var("PGBACKREST_REPO1_CIPHER_TYPE")
+            .unwrap_or_else(|_| {
+                if pgbackrest_repo1_cipher_pass.is_some() {
+                    "aes-256-cbc".into()
+                } else {
+                    "none".into()
+                }
+            });
+
+        let pgbackrest_repo1_retention_full = std::env::var("PGBACKREST_REPO1_RETENTION_FULL")
+            .unwrap_or_else(|_| "2".into())
+            .parse::<u32>()
+            .context("PGBACKREST_REPO1_RETENTION_FULL must be a positive integer")?;
+
+        let pgbackrest_repo1_retention_archive =
+            std::env::var("PGBACKREST_REPO1_RETENTION_ARCHIVE")
+                .unwrap_or_else(|_| "2".into())
+                .parse::<u32>()
+                .context("PGBACKREST_REPO1_RETENTION_ARCHIVE must be a positive integer")?;
+
+        let pgbackrest_repo1_retention_diff = std::env::var("PGBACKREST_REPO1_RETENTION_DIFF")
+            .ok()
+            .map(|s| {
+                s.parse::<u32>()
+                    .context("PGBACKREST_REPO1_RETENTION_DIFF must be a positive integer")
+            })
+            .transpose()?;
+
+        let pgbackrest_repo1_s3_bucket = std::env::var("PGBACKREST_REPO1_S3_BUCKET").ok();
+        let pgbackrest_repo1_s3_endpoint = std::env::var("PGBACKREST_REPO1_S3_ENDPOINT").ok();
+        let pgbackrest_repo1_s3_region = std::env::var("PGBACKREST_REPO1_S3_REGION")
+            .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+            .or_else(|_| std::env::var("AWS_REGION"))
+            .ok();
+
+        let pgbackrest_repo1_s3_key = std::env::var("PGBACKREST_REPO1_S3_KEY")
+            .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
+            .ok();
+
+        let pgbackrest_repo1_s3_key_secret = std::env::var("PGBACKREST_REPO1_S3_KEY_SECRET")
+            .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
+            .ok()
+            .or_else(|| {
+                std::env::var("PGBACKREST_REPO1_S3_KEY_SECRET_FILE")
+                    .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY_FILE"))
+                    .ok()
+                    .and_then(|path| {
+                        std::fs::read_to_string(path)
+                            .ok()
+                            .map(|s| s.trim_end().to_string())
+                    })
+            });
+
+        let pgbackrest_repo1_s3_token = std::env::var("PGBACKREST_REPO1_S3_TOKEN")
+            .or_else(|_| std::env::var("AWS_SESSION_TOKEN"))
+            .ok();
+
+        let pgbackrest_repo1_s3_uri_style = std::env::var("PGBACKREST_REPO1_S3_URI_STYLE").ok();
+
+        let pgbackrest_repo1_s3_verify_tls = std::env::var("PGBACKREST_REPO1_S3_VERIFY_TLS").ok();
+
+        let pg_readiness_timeout_secs = std::env::var("PG_READINESS_TIMEOUT_SECS")
+            .unwrap_or_else(|_| "120".into())
+            .parse::<u64>()
+            .context("PG_READINESS_TIMEOUT_SECS must be a positive integer")?;
+
+        let pg_readiness_poll_interval_ms = std::env::var("PG_READINESS_POLL_INTERVAL_MS")
+            .unwrap_or_else(|_| "2000".into())
+            .parse::<u64>()
+            .context("PG_READINESS_POLL_INTERVAL_MS must be a positive integer")?;
+
+        Ok(Config {
+            pgdata,
+            pgport: std::env::var("PGPORT")
+                .unwrap_or_else(|_| "5432".into())
+                .parse::<u16>()
+                .context("PGPORT must be a valid port number")?,
+            pguser,
+            pgpassword: std::env::var("POSTGRES_PASSWORD").ok().or_else(|| {
+                std::env::var("POSTGRES_PASSWORD_FILE")
+                    .ok()
+                    .and_then(|path| {
+                        std::fs::read_to_string(path)
+                            .ok()
+                            .map(|s| s.trim_end().to_string())
+                    })
+            }),
+            pgdatabase,
+            pgback_data,
+            pgbackrest_stanza: std::env::var("PGBACKREST_STANZA")
+                .unwrap_or_else(|_| "production".into()),
+            pgbackrest_repo1_type,
+            pgbackrest_repo1_path,
+            pgbackrest_repo1_cipher_pass,
+            pgbackrest_repo1_cipher_type,
+            pgbackrest_repo1_retention_full,
+            pgbackrest_repo1_retention_archive,
+            pgbackrest_repo1_retention_diff,
+            pgbackrest_restore_target: std::env::var("PGBACKREST_RESTORE_TARGET").ok(),
+            pgbackrest_restore_type: std::env::var("PGBACKREST_RESTORE_TYPE").ok(),
+            pgbackrest_repo1_s3_bucket,
+            pgbackrest_repo1_s3_endpoint,
+            pgbackrest_repo1_s3_region,
+            pgbackrest_repo1_s3_key,
+            pgbackrest_repo1_s3_key_secret,
+            pgbackrest_repo1_s3_token,
+            pgbackrest_repo1_s3_uri_style,
+            pgbackrest_repo1_s3_verify_tls,
+            cronfile: std::env::var("CRONFILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("/etc/pgbackrest/cronjob")),
+            notification_url: std::env::var("NOTIFICATION_URL").ok(),
+            instance_name: std::env::var("INSTANCE_NAME").unwrap_or_else(|_| "postgres".into()),
+            notification_retries: std::env::var("NOTIFICATION_RETRIES")
+                .unwrap_or_else(|_| "3".into())
+                .parse::<u32>()
+                .context("NOTIFICATION_RETRIES must be a non-negative integer")?,
+            http_listen_addr: std::env::var("HTTP_LISTEN_ADDR")
+                .unwrap_or_else(|_| "0.0.0.0:9000".into()),
+            pg_readiness_timeout: Duration::from_secs(pg_readiness_timeout_secs),
+            pg_readiness_poll_interval: Duration::from_millis(pg_readiness_poll_interval_ms),
+        })
+    }
+
+    /// Returns the parsed `RestoreTarget` for pgBackRest restore operations.
+    pub fn restore_target(&self) -> Option<crate::pgbackrest::client::RestoreTarget> {
+        let rtype = self.pgbackrest_restore_type.as_deref().unwrap_or("time");
+        if rtype == "immediate" {
+            return Some(crate::pgbackrest::client::RestoreTarget::Immediate);
+        }
+        if let Some(ref target) = self.pgbackrest_restore_target {
+            match rtype {
+                "name" => Some(crate::pgbackrest::client::RestoreTarget::Name(
+                    target.clone(),
+                )),
+                "lsn" => Some(crate::pgbackrest::client::RestoreTarget::Lsn(
+                    target.clone(),
+                )),
+                _ => Some(crate::pgbackrest::client::RestoreTarget::Time(
+                    target.clone(),
+                )),
+            }
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static TEST_ENV_MUTEX: Mutex<()> = Mutex::new(());
+
+    fn with_env<F: FnOnce() -> R, R>(vars: HashMap<&str, &str>, f: F) -> R {
+        let _lock = TEST_ENV_MUTEX.lock().unwrap();
+        let saved: Vec<(&str, Option<String>)> =
+            vars.keys().map(|k| (*k, std::env::var(k).ok())).collect();
+
+        for (k, v) in &vars {
+            unsafe { std::env::set_var(k, v) };
+        }
+        let result = f();
+        for (k, prev) in saved {
+            match prev {
+                Some(v) => unsafe { std::env::set_var(k, v) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn test_defaults_are_sane() {
+        let _lock = TEST_ENV_MUTEX.lock().unwrap();
+        let prev_pass = std::env::var("PGBACKREST_REPO1_CIPHER_PASS").ok();
+        let prev_cipher = std::env::var("PGBACKREST_REPO1_CIPHER_TYPE").ok();
+        unsafe {
+            std::env::remove_var("PGBACKREST_REPO1_CIPHER_PASS");
+            std::env::remove_var("PGBACKREST_REPO1_CIPHER_TYPE");
+        }
+
+        // With no env vars set, defaults must not panic.
+        let cfg = Config::from_env().expect("default config must parse");
+        assert_eq!(cfg.pguser, "postgres");
+        assert_eq!(cfg.pgport, 5432);
+        assert_eq!(cfg.pgbackrest_stanza, "production");
+        assert_eq!(cfg.pgbackrest_repo1_cipher_type, "none");
+        assert!(cfg.pgbackrest_repo1_cipher_pass.is_none());
+
+        if let Some(p) = prev_pass {
+            unsafe { std::env::set_var("PGBACKREST_REPO1_CIPHER_PASS", p) };
+        }
+        if let Some(c) = prev_cipher {
+            unsafe { std::env::set_var("PGBACKREST_REPO1_CIPHER_TYPE", c) };
+        }
+    }
+
+    #[test]
+    fn test_cipher_type_auto_set_when_pass_provided() {
+        let vars: HashMap<&str, &str> = [("PGBACKREST_REPO1_CIPHER_PASS", "s3cr3t")].into();
+        with_env(vars, || {
+            let cfg = Config::from_env().unwrap();
+            assert_eq!(cfg.pgbackrest_repo1_cipher_type, "aes-256-cbc");
+            assert_eq!(cfg.pgbackrest_repo1_cipher_pass.as_deref(), Some("s3cr3t"));
+        });
+    }
+
+    #[test]
+    fn test_custom_stanza_name() {
+        let vars: HashMap<&str, &str> = [("PGBACKREST_STANZA", "staging")].into();
+        with_env(vars, || {
+            let cfg = Config::from_env().unwrap();
+            assert_eq!(cfg.pgbackrest_stanza, "staging");
+        });
+    }
+
+    #[test]
+    fn test_invalid_port_returns_error() {
+        let vars: HashMap<&str, &str> = [("PGPORT", "not_a_port")].into();
+        with_env(vars, || {
+            assert!(Config::from_env().is_err());
+        });
+    }
+
+    #[test]
+    fn test_debug_masks_sensitive_fields() {
+        let vars: HashMap<&str, &str> = [
+            ("POSTGRES_PASSWORD", "super_secret_pg_pass"),
+            ("PGBACKREST_REPO1_CIPHER_PASS", "super_secret_cipher_key"),
+            (
+                "NOTIFICATION_URL",
+                "https://user:secret_token@hooks.slack.com/services/1/2/3",
+            ),
+        ]
+        .into();
+        with_env(vars, || {
+            let cfg = Config::from_env().unwrap();
+            let debug_str = format!("{:?}", cfg);
+            assert!(!debug_str.contains("super_secret_pg_pass"));
+            assert!(!debug_str.contains("super_secret_cipher_key"));
+            assert!(debug_str.contains("********"));
+        });
+    }
+
+    #[test]
+    fn test_secret_file_reading() {
+        use std::io::Write;
+        let mut cipher_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(cipher_file, "file_secret_pass\n").unwrap();
+        let cipher_path = cipher_file.path().to_str().unwrap().to_string();
+
+        let mut s3_secret_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(s3_secret_file, "aws_secret_key_from_file").unwrap();
+        let s3_secret_path = s3_secret_file.path().to_str().unwrap().to_string();
+
+        let vars: HashMap<&str, &str> = [
+            ("PGBACKREST_REPO1_CIPHER_PASS_FILE", cipher_path.as_str()),
+            (
+                "PGBACKREST_REPO1_S3_KEY_SECRET_FILE",
+                s3_secret_path.as_str(),
+            ),
+            ("PGBACKREST_REPO1_RETENTION_DIFF", "7"),
+        ]
+        .into();
+
+        with_env(vars, || {
+            let cfg = Config::from_env().unwrap();
+            assert_eq!(
+                cfg.pgbackrest_repo1_cipher_pass.as_deref(),
+                Some("file_secret_pass")
+            );
+            assert_eq!(
+                cfg.pgbackrest_repo1_s3_key_secret.as_deref(),
+                Some("aws_secret_key_from_file")
+            );
+            assert_eq!(cfg.pgbackrest_repo1_retention_diff, Some(7));
+        });
+    }
+}

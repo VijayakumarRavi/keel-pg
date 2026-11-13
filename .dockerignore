@@ -11,3 +11,7 @@ tests
 .env
 docker-bake.hcl
 renovate.json
+# Rust build artifacts — never needed in Docker context
+target
+.cargo
+

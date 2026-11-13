@@ -1,0 +1,296 @@
+//! Async wrapper around the `pgbackrest` CLI.
+//!
+//! All interactions with pgBackRest go through this module.  We never link
+//! against pgBackRest as a library — we always invoke it as a subprocess so
+//! that the operator binary can be compiled once for all PostgreSQL versions.
+
+use anyhow::{bail, Context, Result};
+use std::time::Duration;
+use tokio::process::Command;
+use tracing::{debug, error, info, instrument};
+
+use super::schema::{BackupType, StanzaInfo};
+
+/// Outcome of a backup run.
+#[derive(Debug, Clone)]
+pub struct BackupResult {
+    pub stanza: String,
+    pub backup_type: BackupType,
+    pub duration: Duration,
+    pub database_size: Option<i64>,
+    pub repo_size: Option<i64>,
+    /// Combined stdout + stderr captured from pgbackrest.
+    pub output: String,
+}
+
+/// Point-in-time restore target.
+#[derive(Debug, Clone)]
+pub enum RestoreTarget {
+    /// Restore to a specific timestamp (RFC 3339 / ISO 8601).
+    Time(String),
+    /// Restore to a specific LSN.
+    Lsn(String),
+    /// Restore to a named backup label.
+    Name(String),
+    /// Restore to the immediate end of the backup (no WAL replay).
+    Immediate,
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Public API
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Query `pgbackrest info --output=json` and return the parsed stanza list.
+///
+/// Returns `Ok(vec![])` when the repository is empty / no stanzas have been
+/// created yet.  Returns `Err` only on subprocess failure or JSON parse error.
+#[instrument(fields(stanza))]
+pub async fn info(stanza: Option<&str>) -> Result<Vec<StanzaInfo>> {
+    let mut args = vec!["info", "--output=json"];
+    let stanza_flag: String;
+    if let Some(s) = stanza {
+        stanza_flag = format!("--stanza={}", s);
+        args.push(&stanza_flag);
+    }
+
+    let out = run_pgbackrest(&args).await?;
+    if !out.success {
+        bail!(
+            "pgbackrest info failed (exit code non-zero): stdout='{}', stderr='{}'",
+            out.stdout.trim(),
+            out.stderr.trim()
+        );
+    }
+    if out.stdout.trim().is_empty() || out.stdout.trim() == "[]" {
+        return Ok(vec![]);
+    }
+
+    let stanzas: Vec<StanzaInfo> = serde_json::from_str(&out.stdout)
+        .with_context(|| format!("failed to parse pgbackrest info JSON: {}", out.stdout))?;
+    Ok(stanzas)
+}
+
+/// Create a stanza (`pgbackrest stanza-create`).
+#[instrument(fields(stanza))]
+pub async fn stanza_create(stanza: &str) -> Result<()> {
+    let stanza_flag = format!("--stanza={}", stanza);
+    let out = run_pgbackrest(&[&stanza_flag, "stanza-create"]).await?;
+    if !out.success {
+        bail!(
+            "pgbackrest stanza-create failed for stanza '{}': {}",
+            stanza,
+            out.error_message()
+        );
+    }
+    Ok(())
+}
+
+/// Run a backup of the given type.
+#[instrument(fields(stanza, backup_type = %backup_type))]
+pub async fn backup(stanza: &str, backup_type: BackupType) -> Result<BackupResult> {
+    let start = std::time::Instant::now();
+    let stanza_flag = format!("--stanza={}", stanza);
+    let type_flag = format!("--type={}", backup_type);
+    let out = run_pgbackrest(&[&stanza_flag, &type_flag, "backup"]).await?;
+
+    if !out.success {
+        bail!(
+            "pgbackrest backup ({}) failed for stanza '{}': {}",
+            backup_type,
+            stanza,
+            out.error_message()
+        );
+    }
+
+    let (database_size, repo_size) = match info(Some(stanza)).await {
+        Ok(stanzas) => {
+            let sizes = stanzas
+                .iter()
+                .find(|s| s.name == stanza)
+                .and_then(|s| s.latest_backup())
+                .map(|b| (b.info.size, b.info.repository.size));
+            match sizes {
+                Some((db, repo)) => (db, repo),
+                None => (None, None),
+            }
+        }
+        Err(_) => (None, None),
+    };
+
+    Ok(BackupResult {
+        stanza: stanza.to_string(),
+        backup_type,
+        duration: start.elapsed(),
+        database_size,
+        repo_size,
+        output: format!("{}\n{}", out.stdout, out.stderr),
+    })
+}
+
+/// Restore from the most recent backup (or a specific target).
+///
+/// Uses `--delta` by default so pgBackRest can diff against any partially
+/// written `$PGDATA` files rather than blindly overwriting.
+#[instrument(fields(stanza, delta, ?target))]
+pub async fn restore(stanza: &str, delta: bool, target: Option<RestoreTarget>) -> Result<()> {
+    let stanza_flag = format!("--stanza={}", stanza);
+    let mut args: Vec<String> = vec![stanza_flag, "restore".into()];
+
+    if delta {
+        args.push("--delta".into());
+    }
+
+    if let Some(t) = target {
+        match t {
+            RestoreTarget::Time(ts) => {
+                args.push(format!("--target={}", ts));
+                args.push("--type=time".into());
+            }
+            RestoreTarget::Lsn(lsn) => {
+                args.push(format!("--target={}", lsn));
+                args.push("--type=lsn".into());
+            }
+            RestoreTarget::Name(label) => {
+                args.push(format!("--target={}", label));
+                args.push("--type=name".into());
+            }
+            RestoreTarget::Immediate => {
+                args.push("--type=immediate".into());
+            }
+        }
+        args.push("--target-action=promote".into());
+    }
+
+    // Log level for restore so it's visible in container logs.
+    args.push("--log-level-console=info".into());
+
+    let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run_pgbackrest(&str_args).await?;
+
+    if !out.success {
+        bail!(
+            "pgbackrest restore failed for stanza '{}': {}",
+            stanza,
+            out.error_message()
+        );
+    }
+
+    Ok(())
+}
+
+/// Run `pgbackrest check` to verify WAL archiving is working.
+#[instrument(fields(stanza))]
+pub async fn check(stanza: &str) -> Result<()> {
+    let stanza_flag = format!("--stanza={}", stanza);
+    let out = run_pgbackrest(&[&stanza_flag, "check"]).await?;
+    if !out.success {
+        bail!(
+            "pgbackrest check failed for stanza '{}': {}",
+            stanza,
+            out.error_message()
+        );
+    }
+    Ok(())
+}
+
+/// Run `pgbackrest verify` to validate backup set integrity.
+#[instrument(fields(stanza))]
+pub async fn verify(stanza: &str) -> Result<()> {
+    let stanza_flag = format!("--stanza={}", stanza);
+    let out = run_pgbackrest(&[&stanza_flag, "verify"]).await?;
+    if !out.success {
+        bail!(
+            "pgbackrest verify failed for stanza '{}': {}",
+            stanza,
+            out.error_message()
+        );
+    }
+    info!(stanza, "pgbackrest verify completed successfully");
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Internal helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct PgBackRestOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl PgBackRestOutput {
+    fn error_message(&self) -> String {
+        let err = self.stderr.trim();
+        let out = self.stdout.trim();
+        if !err.is_empty() && !out.is_empty() {
+            format!("{}: {}", err, out)
+        } else if !err.is_empty() {
+            err.to_string()
+        } else if !out.is_empty() {
+            out.to_string()
+        } else {
+            "unknown pgbackrest error (no output)".to_string()
+        }
+    }
+}
+
+/// Execute `pgbackrest` with the given arguments as the current user.
+///
+/// pgBackRest is expected to be on `$PATH` (installed via apt in the Docker
+/// image).  stdout and stderr are captured separately.
+async fn run_pgbackrest(args: &[&str]) -> Result<PgBackRestOutput> {
+    debug!(?args, "executing pgbackrest");
+
+    let is_root = nix::unistd::Uid::current().is_root();
+    let mut cmd = if is_root {
+        let mut c = Command::new("gosu");
+        c.arg("postgres").arg("pgbackrest");
+        c
+    } else {
+        Command::new("pgbackrest")
+    };
+
+    let output = cmd
+        .args(args)
+        .output()
+        .await
+        .context("failed to spawn pgbackrest — is it installed and on $PATH?")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let success = output.status.success();
+
+    if !success {
+        error!(
+            args = ?args,
+            exit_code = ?output.status.code(),
+            stdout = %stdout,
+            stderr = %stderr,
+            "pgbackrest exited with non-zero status"
+        );
+    } else {
+        debug!(%stdout, %stderr, "pgbackrest succeeded");
+    }
+
+    Ok(PgBackRestOutput {
+        success,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Unit tests for the client helpers that don't require a running pgBackRest.
+    // Integration tests that actually invoke the binary live in tests/.
+
+    #[test]
+    fn test_backup_type_display_round_trip() {
+        assert_eq!(BackupType::Full.to_string(), "full");
+        assert_eq!(BackupType::Diff.to_string(), "diff");
+        assert_eq!(BackupType::Incr.to_string(), "incr");
+    }
+}

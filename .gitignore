@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.log
+.DS_Store
+result
+result-*
+.env
+.vscode/
+.idea/
+*.swp
+*~

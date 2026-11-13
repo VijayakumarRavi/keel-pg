@@ -1,0 +1,195 @@
+//! Notification dispatcher using Mercurio.
+//!
+//! Mercurio is an Apprise-compatible Rust notification library supporting 150+
+//! services (Discord, Telegram, Slack, ntfy, Pushover, Gotify, generic webhooks,
+//! email, Matrix, etc.) via URL schemes.
+//!
+//! Multiple notification destinations can be specified as comma-separated
+//! or newline-separated URLs in the `NOTIFICATION_URL` environment variable.
+//! Notifications are dispatched asynchronously in background tasks and will never
+//! block the supervisor or PostgreSQL lifecycle.
+
+use anyhow::{Context, Result};
+use mercurio::{AsyncMercurio, Message, NotifyType};
+use tracing::{info, warn};
+
+use crate::pgbackrest::client::BackupResult;
+use crate::pgbackrest::schema::BackupType;
+
+/// Format raw byte count into a human-readable string (KiB, MiB, GiB).
+pub fn format_bytes(bytes: i64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.2} KiB", b / KIB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+/// Send a backup-success notification.
+pub async fn send_success(
+    urls: &str,
+    instance_name: &str,
+    result: &BackupResult,
+    retries: u32,
+) -> Result<()> {
+    let title = format!("✅ [{}] PostgreSQL Backup Successful", instance_name);
+    let mut body = format!(
+        "Stanza: {}\nBackup Type: {}\nDuration: {}s\nStatus: Complete",
+        result.stanza,
+        result.backup_type,
+        result.duration.as_secs()
+    );
+
+    if let Some(db_size) = result.database_size {
+        body.push_str(&format!("\nDatabase Size: {}", format_bytes(db_size)));
+    }
+    if let Some(repo_size) = result.repo_size {
+        body.push_str(&format!("\nBackup Size: {}", format_bytes(repo_size)));
+    }
+
+    notify(urls, &title, &body, NotifyType::Success, retries).await
+}
+
+/// Send a backup-failure notification.
+pub async fn send_failure(
+    urls: &str,
+    instance_name: &str,
+    backup_type: &BackupType,
+    err: &anyhow::Error,
+    retries: u32,
+) -> Result<()> {
+    let title = format!("🚨 [{}] PostgreSQL Backup FAILED!", instance_name);
+    let body = format!(
+        "Backup Type: {}\nError: {:#}\nAction: Inspect container logs immediately",
+        backup_type, err
+    );
+
+    notify(urls, &title, &body, NotifyType::Failure, retries).await
+}
+
+/// Send a verification-success notification.
+pub async fn send_verify_success(
+    urls: &str,
+    instance_name: &str,
+    stanza: &str,
+    retries: u32,
+) -> Result<()> {
+    let title = format!("✅ [{}] pgBackRest Verify Successful", instance_name);
+    let body = format!(
+        "Stanza: {}\nStatus: Repository integrity and backup checksums verified successfully",
+        stanza
+    );
+
+    notify(urls, &title, &body, NotifyType::Success, retries).await
+}
+
+/// Send a verification-failure notification.
+pub async fn send_verify_failure(
+    urls: &str,
+    instance_name: &str,
+    stanza: &str,
+    err: &anyhow::Error,
+    retries: u32,
+) -> Result<()> {
+    let title = format!("🚨 [{}] pgBackRest Verify FAILED!", instance_name);
+    let body = format!(
+        "Stanza: {}\nError: {:#}\nAction: Check pgBackRest repository immediately for corruption",
+        stanza, err
+    );
+
+    notify(urls, &title, &body, NotifyType::Failure, retries).await
+}
+
+/// Dispatch a notification message to all configured target URLs using Mercurio.
+async fn notify(urls: &str, title: &str, body: &str, kind: NotifyType, retries: u32) -> Result<()> {
+    let targets: Vec<&str> = urls
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let attempts = retries.max(1);
+    let mut last_err = anyhow::anyhow!("notification delivery failed");
+
+    for attempt in 1..=attempts {
+        let mut m = AsyncMercurio::new();
+        for target in &targets {
+            m.add(target)
+                .with_context(|| format!("failed to register notification URL '{}'", target))?;
+        }
+
+        let msg = Message::new(body).title(title).kind(kind);
+        let report = m.notify(&msg).await;
+        m.close().await;
+
+        if report.is_success() {
+            info!(
+                targets = targets.len(),
+                attempt, "notifications delivered successfully"
+            );
+            return Ok(());
+        }
+
+        for (entry, outcome) in report.failures() {
+            warn!(
+                target = %entry.label,
+                attempt,
+                error = ?outcome.result,
+                "notification delivery attempt failed"
+            );
+        }
+        last_err = anyhow::anyhow!(
+            "one or more notification targets failed on attempt {}/{}",
+            attempt,
+            attempts
+        );
+
+        if attempt < attempts {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_empty_urls_does_nothing() {
+        // Validation that splitting logic handles empty / whitespace safely
+        let urls = "  , \n  ";
+        let targets: Vec<&str> = urls
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn test_multiple_urls_split() {
+        let urls = "discord://123/abc, ntfy://topic \n slack://tokenA/tokenB/tokenC";
+        let targets: Vec<&str> = urls
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0], "discord://123/abc");
+        assert_eq!(targets[1], "ntfy://topic");
+        assert_eq!(targets[2], "slack://tokenA/tokenB/tokenC");
+    }
+}

@@ -1,62 +1,65 @@
 # syntax=docker/dockerfile:1
 
-ARG POSTGRES_TAG="18.4"
+ARG POSTGRES_TAG="18.6"
 
-# --- Builder Stage ---
-FROM alpine:3.24 AS builder
-ARG TARGETARCH
-ARG SHOUTRRR_VERSION
-ARG SUPERCRONIC_VERSION
+# ─── Rust builder (statically linked via musl) ──────────────────────────────
+FROM rust:alpine AS builder
 
-RUN apk add --no-cache wget tar
+RUN apk add --no-cache \
+    musl-dev \
+    pkgconfig \
+    openssl-dev \
+    openssl-libs-static
 
-RUN if [ "$TARGETARCH" = "amd64" ] || [ "$TARGETARCH" = "" ]; then SC_ARCH="amd64"; \
-    elif [ "$TARGETARCH" = "arm64" ]; then SC_ARCH="arm64"; \
-    else echo "Unsupported architecture: $TARGETARCH" && exit 1; fi \
-    && wget -q -O /supercronic "https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC_VERSION}/supercronic-linux-${SC_ARCH}" \
-    && chmod +x /supercronic
+WORKDIR /build
 
-RUN if [ "$TARGETARCH" = "amd64" ] || [ "$TARGETARCH" = "" ]; then SH_ARCH="amd64"; \
-    elif [ "$TARGETARCH" = "arm64" ]; then SH_ARCH="arm64v8"; \
-    else echo "Unsupported architecture for Shoutrrr: $TARGETARCH" && exit 1; fi \
-    && SHOUTRRR_ASSET="shoutrrr_linux_${SH_ARCH}_${SHOUTRRR_VERSION#v}.tar.gz" \
-    && wget -q -O "/${SHOUTRRR_ASSET}" "https://github.com/nicholas-fedor/shoutrrr/releases/download/${SHOUTRRR_VERSION}/${SHOUTRRR_ASSET}" \
-    && wget -q -O /checksums.txt "https://github.com/nicholas-fedor/shoutrrr/releases/download/${SHOUTRRR_VERSION}/checksums.txt" \
-    && cd / && grep -E " ${SHOUTRRR_ASSET}$" checksums.txt | sha256sum -c - \
-    && tar -xzf "/${SHOUTRRR_ASSET}" shoutrrr \
-    && chmod +x /shoutrrr
+COPY Cargo.toml Cargo.lock ./
 
-# --- Final Stage ---
+# Pre-compile dependencies in a cached layer
+RUN mkdir -p src \
+    && echo "pub fn dummy() {}" > src/lib.rs \
+    && echo "fn main() {}" > src/main.rs \
+    && cargo build --release \
+    && rm -rf src
+
+# Build the application
+COPY src ./src
+RUN touch src/main.rs src/lib.rs \
+    && cargo build --release \
+    && cp target/release/autopgbackrest /autopgbackrest
+
+# ─── Final stage ─────────────────────────────────────────────────────────────
 FROM postgres:${POSTGRES_TAG}-trixie
 
 ENV TZ=UTC
 ENV LANG=en_US.utf8
 ENV PGPORT=5432
-ENV PGUSER=postgres
 ENV PGDATA=/var/lib/postgresql/${PG_MAJOR}/data
 ENV PGBACK_DATA=/var/lib/pgbackrest
 
-# --- Install Dependencies & Tools ---
+# Install runtime dependencies:
+# - pgbackrest: backup/restore engine
+# - openssl: SSL cert generation (called by the Rust operator)
+# - postgresql-client: provides pg_isready + psql
+# - ca-certificates: TLS root certificates for external notification providers
+# - curl: for container healthcheck probe against the operator's /healthz endpoint
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
-    jq \
-    bash \
-    tini \
-    tzdata \
+    curl \
+    openssl \
     pgbackrest \
     ca-certificates \
     postgresql-client \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /supercronic /usr/local/bin/supercronic
-COPY --from=builder /shoutrrr /usr/local/bin/shoutrrr
-COPY run-backup.sh /usr/local/bin/run-backup.sh
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/run-backup.sh
+# Copy the Rust operator binary (acts as PID 1 supervisor)
+COPY --from=builder /autopgbackrest /usr/local/bin/autopgbackrest
 
-ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/autopgbackrest"]
 
-HEALTHCHECK --interval=1m --timeout=10s --start-period=1m --retries=3 \
-    CMD pg_isready -U "${POSTGRES_USER:-postgres}" -h 127.0.0.1 && pgbackrest --stanza=production check || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
+    CMD curl -sf http://127.0.0.1:9000/healthz || exit 1
+
+EXPOSE 9000 5432
 
 CMD ["postgres"]

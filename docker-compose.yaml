@@ -1,0 +1,98 @@
+# ==============================================================================
+# Auto-pgBackRest - Production-Ready Docker Compose
+# ==============================================================================
+# Self-healing PostgreSQL database with automated pgBackRest backups,
+# zero-touch disaster recovery, embedded cron scheduler, multi-service
+# alerts (Mercurio 150+), and Prometheus metrics.
+# ==============================================================================
+
+services:
+  db:
+    image: git.vjlab.dev/vijay/autopgbackrest:18.6
+    # Uncomment to build locally from the repository source:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    #   args:
+    #     POSTGRES_TAG: "18.6"
+    container_name: autopgbackrest-db
+    restart: unless-stopped
+
+    # Graceful shutdown: gives Postgres enough time to complete checkpoints
+    # and flush WAL segments cleanly before container termination.
+    stop_signal: SIGTERM
+    stop_grace_period: 60s
+
+    # Shared memory size: essential for PostgreSQL parallel queries, hash joins,
+    # and VACUUM workers. Docker default (64MB) is often too small for production.
+    shm_size: 256mb
+
+    ports:
+      - "5432:5432"  # PostgreSQL wire-protocol port
+      - "9000:9000"  # Operator HTTP (/healthz, /readyz, /metrics)
+
+    environment:
+      # ── PostgreSQL Engine Settings ──────────────────────────────────────────
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_secure_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-app}
+      PGPORT: 5432
+
+      # ── pgBackRest Core Configuration ───────────────────────────────────────
+      PGBACKREST_STANZA: ${PGBACKREST_STANZA:-production}
+      PGBACKREST_REPO1_TYPE: ${PGBACKREST_REPO1_TYPE:-posix}
+      PGBACKREST_REPO1_RETENTION_FULL: ${PGBACKREST_REPO1_RETENTION_FULL:-2}
+      PGBACKREST_REPO1_RETENTION_ARCHIVE: ${PGBACKREST_REPO1_RETENTION_ARCHIVE:-2}
+      # PGBACKREST_REPO1_RETENTION_DIFF: ${PGBACKREST_REPO1_RETENTION_DIFF:-}
+
+      # ── Optional: At-Rest Backup Encryption (AES-256) ───────────────────────
+      # When PGBACKREST_REPO1_CIPHER_PASS is supplied, cipher type defaults to aes-256-cbc.
+      # PGBACKREST_REPO1_CIPHER_PASS: ${PGBACKREST_REPO1_CIPHER_PASS:-}
+
+      # ── Optional: S3 / Cloudflare R2 / MinIO Remote Storage ─────────────────
+      # Switch PGBACKREST_REPO1_TYPE to 's3' and configure credentials below:
+      # PGBACKREST_REPO1_TYPE: s3
+      # PGBACKREST_REPO1_PATH: /backups/production
+      # PGBACKREST_REPO1_S3_BUCKET: my-postgres-backups
+      # PGBACKREST_REPO1_S3_ENDPOINT: s3.amazonaws.com
+      # PGBACKREST_REPO1_S3_REGION: us-east-1
+      # PGBACKREST_REPO1_S3_KEY: ${AWS_ACCESS_KEY_ID:-}
+      # PGBACKREST_REPO1_S3_KEY_SECRET: ${AWS_SECRET_ACCESS_KEY:-}
+      # PGBACKREST_REPO1_S3_URI_STYLE: host # Use 'path' for MinIO or Ceph
+
+      # ── Alerting & Multi-Service Notifications (Mercurio) ───────────────────
+      # Supports 150+ services: discord://, telegram://, slack://, ntfy://, mailto://, json://
+      NOTIFICATION_URL: ${NOTIFICATION_URL:-}
+      INSTANCE_NAME: ${INSTANCE_NAME:-production-db}
+      NOTIFICATION_RETRIES: 3
+
+      # ── Operator Tuning & Observability ─────────────────────────────────────
+      HTTP_LISTEN_ADDR: 0.0.0.0:9000
+      PG_READINESS_TIMEOUT_SECS: 120
+      RUST_LOG: info
+
+    volumes:
+      # Persistent PostgreSQL cluster data directory ($PGDATA)
+      - pgdata:/var/lib/postgresql/18/data
+
+      # Persistent pgBackRest backup repository (when using POSIX / local disk storage)
+      - pgbackrest:/var/lib/pgbackrest
+
+      # Optional: Custom backup schedule crontab (hot-reloaded automatically by operator)
+      # - ./cronjob:/etc/pgbackrest/cronjob:ro
+
+    healthcheck:
+      # Operator liveness endpoint: returns 200 ok when postmaster is accepting connections.
+      # Returns 503 initializing during cold-start restore or initial cluster bootstrap.
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  pgdata:
+    name: autopgbackrest_pgdata
+  pgbackrest:
+    name: autopgbackrest_backups
+

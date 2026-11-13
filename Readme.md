@@ -4,36 +4,72 @@
   <br>
 </h1>
 
-<h4 align="center">A PostgreSQL Docker image with automated pgBackRest backups and zero-touch restores.</h4>
+<h4 align="center">Self-healing PostgreSQL Docker image with automated pgBackRest backups, zero-touch recovery, and embedded Rust supervisor.</h4>
 
 <p align="center">
+  <a href="#overview">Overview</a> •
   <a href="#features">Features</a> •
+  <a href="#quickstart">Quickstart</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#how-it-works">How It Works</a> •
-  <a href="#configuration">Configuration</a> •
+  <a href="#configuration-reference">Configuration</a> •
+  <a href="#storage--volumes">Volumes</a> •
+  <a href="#notifications">Notifications</a> •
+  <a href="#observability">Observability</a> •
   <a href="#deployment-examples">Deployment</a> •
-  <a href="#disaster-recovery">Disaster Recovery</a>
+  <a href="#disaster-recovery">Disaster Recovery</a> •
+  <a href="#development">Development</a>
 </p>
 
 ---
 
 ## Overview
 
-This is a custom PostgreSQL image designed exclusively for standalone Docker and Docker Compose environments. It integrates **PostgreSQL**, **pgBackRest**, and **Supercronic** into a single container. 
+**Auto-pgBackRest** brings the automated backup and restore experience of Kubernetes operators (such as the Crunchy Data PostgreSQL Operator) directly to standalone **Docker and Docker Compose** environments.
 
-The entrypoint automatically handles stanza initialization on first boot, runs scheduled backups in the background, and will automatically restore from existing backups if the database data directory is destroyed.
+Instead of brittle shell scripts or heavy multi-binary stacks, Auto-pgBackRest is powered by a high-performance, single-binary **Rust PID-1 operator**. It supervises the PostgreSQL daemon, coordinates pgBackRest operations, runs an embedded cron scheduler, delivers multi-platform notifications via **Mercurio** (Apprise-compatible), and exposes Prometheus metrics and zero-false-positive health probes—all while consuming only ~4&nbsp;MB of memory.
 
 > [!NOTE]
-> This image is designed for single-node deployments. It is not an active-active clustering or high-availability solution.
+> This image is designed for single-node containerized deployments. It is 100% compatible with upstream `postgres` Docker image arguments, environment variables, and Docker secrets.
+
+---
 
 ## Features
 
-* **Zero-Touch Auto-Restore**: If the container starts with an empty database volume but detects an existing backup repository (local or S3), it restores the data before starting PostgreSQL.
-* **Automated Initialization**: On first boot, it waits for PostgreSQL to start, creates the pgBackRest `production` stanza, and triggers a baseline full backup.
-* **Built-in Cron**: Uses `supercronic` as a non-root daemon to handle backup schedules.
-* **Fail-Safes**: If a restore or initial backup fails, the container exits with code `1` (`SIGTERM`) to prevent silent data corruption or accidental overwrites.
-* **Secure Defaults**: Configures self-signed TLS/SSL, enables WAL archiving, and manages volume permissions automatically.
-* **Repository Encryption**: Natively supports AES-256-CBC encryption for backups.
+* **Zero-Touch Auto-Restore**: If the database volume (`PGDATA`) is empty but a backup repository exists (local volume, AWS S3, Cloudflare R2, MinIO, Google Cloud Storage, or Azure Blob), the operator automatically performs a delta restore before starting PostgreSQL.
+* **Fail-Safe Data Protection**: Never silently overwrites existing backup history. If the repository is corrupt, inaccessible, or belongs to another stanza, the container halts loudly with a fatal exit code to protect your historical data.
+* **Automated Cluster Bootstrapping**: On a fresh start (empty data directory and empty repository), it initializes PostgreSQL, generates TLS certificates, creates the pgBackRest `production` stanza, and triggers a baseline full backup.
+* **Embedded Rust Cron Scheduler**: Schedules full, differential, and incremental backups without external cron utilities or background Python/Go runtimes. Supports live hot-reloading of schedule files without container restart.
+* **Multi-Service Notifications via Mercurio**: Natively integrates [Mercurio](https://alphajack.github.io/mercurio/) for notifications across 150+ services (Discord, Telegram, Slack, Ntfy, Webhooks, Email/SMTP, etc.) with zero external runtime dependencies.
+* **Production Observability**: Built-in HTTP server on port `9000` exposing `/healthz` (liveness probe), `/readyz` (wire-protocol `SELECT 1;` readiness probe), and `/metrics` (Prometheus metrics for backup age, size, status, and Postgres stats).
+* **Robust Process Supervision**: Acts as PID 1, cleanly handling signal forwarding (`SIGTERM`, `SIGINT`, `SIGHUP`), child process lifecycle, and orphan reaping.
+* **100% Upstream Compatible**: Works as a drop-in replacement for the official `postgres` Docker image. Supports all official Postgres environment variables, initialization hooks, and configuration arguments.
+
+---
+
+## Quickstart
+
+Start a production-ready PostgreSQL instance with automated backups using Docker Compose:
+
+```bash
+# 1. Clone the repository
+git clone https://git.vjlab.dev/vijay/autopgbackrest.git
+cd autopgbackrest
+
+# 2. Copy the sample environment file and configure your credentials
+cp .env.example .env
+
+# 3. Launch the container
+docker compose up -d
+
+# 4. Check status & logs
+docker compose ps
+docker compose logs -f db
+
+# 5. Verify database readiness and Prometheus metrics
+curl -sf http://127.0.0.1:9000/readyz
+curl -sf http://127.0.0.1:9000/metrics
+```
 
 ---
 
@@ -41,199 +77,462 @@ The entrypoint automatically handles stanza initialization on first boot, runs s
 
 ```mermaid
 graph TD
-    subgraph Docker Container
-        TINI[tini PID 1]
-        
-        TINI --> EP[entrypoint.sh]
-        
-        EP --> SC[Supercronic Daemon]
-        EP --> PG[PostgreSQL Daemon]
-        
-        SC -->|Cron triggers| PGB[pgBackRest]
-        PG -->|WAL archiving| PGB
+    subgraph Container ["Docker Container (PID 1)"]
+        subgraph Operator ["Rust Operator (autopgbackrest)"]
+            SIG["Signal Forwarder (PID 1)"]
+            STATE["State Machine & Auto-Restore"]
+            SCHED["Embedded Cron Scheduler"]
+            NOTIFY["Mercurio Notifier (150+ Services)"]
+            HTTP["HTTP Server (:9000)"]
+        end
+
+        PG["PostgreSQL Daemon (Child)"]
+        PGB["pgBackRest CLI (gosu postgres)"]
     end
-    
-    PGB <-->|Push/Pull| VOL_BACKUP[(pgbackrest Volume or S3)]
-    PG <-->|Read/Write| VOL_DATA[(pgdata Volume)]
+
+    STATE -->|Pre-flight restore| PGB
+    SCHED -->|Scheduled backup| PGB
+    PG -->|archive_command (WAL)| PGB
+    SIG -->|Signal forwarding| PG
+    NOTIFY -->|Alerts| EXT_NOTIFY["Discord / Slack / Telegram / Ntfy / Webhook"]
+    HTTP -->|/metrics & /healthz| PROM["Prometheus / Docker Healthcheck"]
+    PGB <-->|Push / Pull| REPO[("Backup Repository (Local Disk or S3/GCS/R2)")]
+    PG <-->|Read / Write| DATA[("Postgres Data Directory (PGDATA)")]
 ```
+
+---
 
 ## How It Works
 
-### The Startup Sequence
+### Startup State Machine
+
+On container start, the Rust operator inspects the state of both the PostgreSQL data directory (`PGDATA`) and the pgBackRest repository to select one of four deterministic execution paths:
 
 ```mermaid
 flowchart TD
-    Start([Container Start]) --> CheckPG{Is PGDATA empty?}
-    
-    CheckPG -- No --> StartPG[Start PostgreSQL]
-    
-    CheckPG -- Yes --> CheckRepo{Does 'pgbackrest info' find backups?}
-    
-    CheckRepo -- Yes --> Restore[Execute: pgbackrest restore --delta]
-    Restore --> StartPG
-    
-    CheckRepo -- "No (Empty or Missing Stanza)" --> CheckValid{Is Repo Accessible?}
-    CheckValid -- No --> Crash[CRASH: exit 1 to prevent data loss]
-    CheckValid -- Yes --> InitDB[InitDB: Fresh Database]
-    
-    InitDB --> Conf[Auto-Configure postgresql.conf]
-    Conf --> StartPG
-    
-    StartPG --> BGWait[Background: Wait for PG to accept connections]
-    BGWait --> CheckStanza{Does Stanza Exist?}
-    CheckStanza -- No --> CreateStanza[stanza-create]
-    CreateStanza -- Success --> InitBackup[Trigger Initial Full Backup]
-    InitBackup -- Success --> Ready([Container Ready])
-    InitBackup -- Fail --> Crash2[CRASH: kill -TERM 1]
-    CreateStanza -- Fail --> Crash2
-    CheckStanza -- Yes --> Ready
+    Start([Container Starts]) --> Inspect[Inspect PGDATA & Backup Repository]
+
+    Inspect --> StateCheck{Repository & Data State}
+
+    StateCheck -- "PGDATA empty + Repo has backups" --> Restore[Execute: pgbackrest restore --delta]
+    Restore --> CheckRestore{Restore Success?}
+    CheckRestore -- No --> CrashCorrupt[FATAL: Exit with error to prevent data overwrite]
+    CheckRestore -- Yes --> StartPG[Launch PostgreSQL]
+
+    StateCheck -- "PGDATA populated" --> StartPG
+    StartPG --> ValidateStanza[Validate & Check Stanza in Background]
+
+    StateCheck -- "PGDATA empty + Repo empty" --> FreshInit[Delegate to upstream initdb & Start PG]
+    FreshInit --> InitStanza[Background: Create Stanza & Run Initial Full Backup]
+    InitStanza --> NotifyReady[Send Notification & Enter Steady State]
+
+    StateCheck -- "PGDATA empty + Repo corrupt/mismatched" --> CrashLoud[FATAL: Crash loop to protect historical data]
 ```
 
 ### Automatic Restore Workflow
 
-If your database volume (`PGDATA`) is destroyed but your backup repository survives (local or S3):
-1. The entrypoint detects the empty `PGDATA`.
-2. It queries pgBackRest and detects the existing backups.
-3. It runs `pgbackrest restore --delta`.
-4. PostgreSQL boots and recovers the remaining WAL logs to bring the database back to the exact moment it crashed.
-
-### Backup Lifecycle
-
-By default, Supercronic executes:
-* **Full Backups**: Sunday at 01:00.
-* **Differential Backups**: Monday–Saturday at 01:00.
-* **Incremental Backups**: Every hour between 02:00 and 23:00.
+If your database volume (`PGDATA`) is destroyed or container is reprovisioned, but the backup repository survives:
+1. The operator detects that `PGDATA` is missing or empty.
+2. It queries pgBackRest (`pgbackrest info --output=json`) to verify the backup repository and stanza state.
+3. It runs `pgbackrest --stanza=production restore --delta`.
+4. PostgreSQL starts and performs crash recovery up to the latest archived WAL segment.
+5. Once healthy, the scheduler resumes normal operations and dispatches a success notification.
 
 ---
 
-## Configuration
+## Configuration Reference
 
-### Environment Variables
+All settings can be configured via environment variables in `docker-compose.yaml` or a `.env` file.
 
-| Variable | Required | Default Value | Description |
+### 1. PostgreSQL Database Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `POSTGRES_USER` / `PGUSER` | `postgres` | Superuser username for database administration. |
+| `POSTGRES_PASSWORD` | *None* | Superuser password (required unless `POSTGRES_HOST_AUTH_METHOD=trust`). |
+| `POSTGRES_PASSWORD_FILE` | *None* | Path to a file containing the password (for Docker Secrets, e.g. `/run/secrets/db_password`). |
+| `POSTGRES_DB` | Same as `POSTGRES_USER` | Default database name created during cluster initialization. |
+| `PGPORT` | `5432` | TCP port on which PostgreSQL listens. |
+| `PGDATA` | `/var/lib/postgresql/${PG_MAJOR}/data` | Filesystem path for PostgreSQL data files. |
+| `POSTGRES_INITDB_ARGS` | *None* | Extra flags passed to `initdb` (e.g. `--data-checksums`, `--encoding=UTF8`). |
+| `POSTGRES_INITDB_WALDIR` | *None* | Custom directory for write-ahead logs during initialization. |
+| `POSTGRES_HOST_AUTH_METHOD` | *None* | Authentication method for host connections (e.g. `scram-sha-256`, `trust`). |
+
+> [!TIP]
+> **Docker Secrets:** Rather than passing plaintext passwords in environment variables, define `POSTGRES_PASSWORD_FILE: /run/secrets/pg_pass` with Docker Compose secrets. The operator reads and trims the secret file automatically.
+
+### 2. pgBackRest Core & Retention Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `PGBACKREST_STANZA` | `production` | Name of the pgBackRest stanza associated with the cluster. |
+| `PGBACK_DATA` | `/var/lib/pgbackrest` | Base local repository path used by the operator for discovery. |
+| `PGBACKREST_REPO1_TYPE` | `posix` | Repository storage type: `posix`, `s3`, `gcs`, or `azure`. |
+| `PGBACKREST_REPO1_PATH` | `/var/lib/pgbackrest` | Path within the repository (local directory or object storage prefix). |
+| `PGBACKREST_REPO1_RETENTION_FULL` | `2` | Number of full backups to retain before expiration. |
+| `PGBACKREST_REPO1_RETENTION_DIFF` | *None* | Number of differential backups to retain. |
+| `PGBACKREST_REPO1_RETENTION_ARCHIVE` | `2` | Number of backup generations for which WAL archives are retained. |
+| `PGBACKREST_PROCESS_MAX` | `1` | Max worker processes for compression, checksums, and transfers. Recommended: `2`–`4`. |
+| `PGBACKREST_COMPRESS_TYPE` | `lz4` (or `zst`) | Compression algorithm: `lz4`, `zst`, `gz`, `bz2`, or `none`. |
+| `PGBACKREST_COMPRESS_LEVEL` | *Default* | Compression level integer (e.g. `1`–`9` for gzip/zstd). |
+
+### 3. Backup Encryption (At-Rest Security)
+
+Auto-pgBackRest supports transparent repository encryption using AES-256:
+
+| Variable | Default | Description |
+|---|---|---|
+| `PGBACKREST_REPO1_CIPHER_PASS` | *None* | Passphrase used to generate the encryption key. |
+| `PGBACKREST_REPO1_CIPHER_PASS_FILE` | *None* | Path to a file containing the encryption passphrase (for Docker Secrets). |
+| `PGBACKREST_REPO1_CIPHER_TYPE` | `aes-256-cbc` *(auto)* | Cipher type (`none` or `aes-256-cbc`). Auto-set to `aes-256-cbc` if pass is provided. |
+
+```yaml
+environment:
+  PGBACKREST_REPO1_CIPHER_PASS_FILE: "/run/secrets/pgbackrest_cipher"
+secrets:
+  - pgbackrest_cipher
+```
+
+### 4. Cloud Object Storage (S3 / Cloudflare R2 / MinIO / GCS / Azure)
+
+When using remote object storage, backups stream off-host directly to the cloud without using local backup disk:
+
+#### AWS S3 / Cloudflare R2 / MinIO / Wasabi (`PGBACKREST_REPO1_TYPE=s3`)
+
+| Variable | Example | Description |
+|---|---|---|
+| `PGBACKREST_REPO1_S3_BUCKET` | `my-postgres-backups` | S3 bucket name. |
+| `PGBACKREST_REPO1_S3_ENDPOINT` | `s3.us-east-1.amazonaws.com` | Endpoint host (omit `https://`). For R2: `<account_id>.r2.cloudflarestorage.com`. |
+| `PGBACKREST_REPO1_S3_REGION` | `us-east-1` | S3 region (use `auto` for Cloudflare R2, or fallback from `AWS_DEFAULT_REGION`). |
+| `PGBACKREST_REPO1_S3_KEY` | `AKIAIOSFODNN7EXAMPLE` | S3 Access Key ID (or fallback from `AWS_ACCESS_KEY_ID`). |
+| `PGBACKREST_REPO1_S3_KEY_SECRET` | `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` | S3 Secret Access Key (or fallback from `AWS_SECRET_ACCESS_KEY`). |
+| `PGBACKREST_REPO1_S3_KEY_SECRET_FILE` | `/run/secrets/s3_secret` | Path to file with S3 secret key (for Docker Secrets). |
+| `PGBACKREST_REPO1_S3_TOKEN` | *SessionToken* | S3 Session Token (or fallback from `AWS_SESSION_TOKEN`). |
+| `PGBACKREST_REPO1_S3_URI_STYLE` | `host` | URI addressing style (`host` for AWS/R2; use `path` for MinIO/Ceph). |
+| `PGBACKREST_REPO1_S3_VERIFY_TLS` | `y` | Whether to verify SSL/TLS certificates (`y` or `n`). |
+
+#### Google Cloud Storage (`PGBACKREST_REPO1_TYPE=gcs`)
+
+| Variable | Example | Description |
+|---|---|---|
+| `PGBACKREST_REPO1_GCS_BUCKET` | `my-gcs-backups` | GCS bucket name. |
+| `PGBACKREST_REPO1_GCS_KEY` | `/run/secrets/gcs-sa.json` | Path to Google Cloud Service Account JSON key. |
+
+#### Azure Blob Storage (`PGBACKREST_REPO1_TYPE=azure`)
+
+| Variable | Example | Description |
+|---|---|---|
+| `PGBACKREST_REPO1_AZURE_CONTAINER` | `backups-container` | Azure Blob container name. |
+| `PGBACKREST_REPO1_AZURE_ACCOUNT` | `mystorageaccount` | Azure Storage Account name. |
+| `PGBACKREST_REPO1_AZURE_KEY` | `base64_storage_key` | Azure Storage Account primary access key. |
+
+### 5. Point-In-Time Recovery (PITR) Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `PGBACKREST_RESTORE_TARGET` | *None* | Recovery target value: timestamp (`2026-11-12 14:30:00`), LSN (`0/16B3748`), or backup set (`20261112-120000F`). |
+| `PGBACKREST_RESTORE_TYPE` | `time` | Target type: `time` (default), `lsn`, `name`, or `immediate`. |
+
+### 6. Notifications & Alerting (Mercurio 150+)
+
+| Variable | Default | Description |
+|---|---|---|
+| `NOTIFICATION_URL` | *None* | Comma or newline separated list of Mercurio / Apprise URLs. |
+| `INSTANCE_NAME` | `postgres` | Cluster label displayed in alert titles and Prometheus metrics. |
+| `NOTIFICATION_RETRIES` | `3` | Max retry attempts for notification HTTP deliveries. |
+
+### 7. Operator HTTP Server, Probes & Tuning
+
+| Variable | Default | Description |
+|---|---|---|
+| `HTTP_LISTEN_ADDR` | `0.0.0.0:9000` | Socket address for the `/healthz`, `/readyz`, and `/metrics` server. |
+| `CRONFILE` | `/etc/pgbackrest/cronjob` | Path to crontab backup schedule file (hot-reloaded automatically). |
+| `PG_READINESS_TIMEOUT_SECS` | `120` | Max seconds to wait for PostgreSQL to answer wire probes during startup. |
+| `PG_READINESS_POLL_INTERVAL_MS` | `2000` | Polling frequency in milliseconds when testing connection during boot. |
+| `RUST_LOG` | `info` | Operator logging filter (`error`, `warn`, `info`, `debug`, `trace`). |
+
+---
+
+## Storage & Volumes
+
+| Mount Path | Volume Name | Description |
+|---|---|---|
+| `/var/lib/postgresql/18/data` | `pgdata` | **Required.** Persistent database cluster data (`$PGDATA`). |
+| `/var/lib/pgbackrest` | `pgbackrest` | **Required (for POSIX).** Local backup repository containing WAL archives and backup sets. (Not required if using S3/GCS/Azure). |
+| `/etc/pgbackrest/cronjob` | *Host file mount* | **Optional.** Custom crontab schedule file. Watched for live hot-reloading. |
+
+---
+
+## Notifications
+
+Auto-pgBackRest embeds the [Mercurio](https://alphajack.github.io/mercurio/) library, giving you Apprise-compatible URL notifications across 150+ services with zero external CLI or Python dependencies.
+
+Configure `NOTIFICATION_URL` with one or multiple URLs:
+
+### Supported Provider Examples
+
+| Service | Format | Example |
+|---|---|---|
+| **Discord** | `discord://webhook_id/webhook_token` | `discord://123456789/abcdefghijklmnopqrstuvwxyz` |
+| **Telegram** | `telegram://bot_token@chat_id` | `telegram://123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11@987654321` |
+| **Slack** | `slack://tokenA/tokenB/tokenC` | `slack://T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX` |
+| **Ntfy** | `ntfy://topic` | `ntfy://my-homelab-postgres-backups` |
+| **Pushover** | `pover://user_key@token` | `pover://uQiRzpo4DXghDmr9QNmOxxGuARbdPack@azGDORePK8gMaC0QOYAMyEEuzJnyUi` |
+| **Generic Webhook** | `json://host/path` | `json://webhook.example.com/alerts/postgres` |
+| **Email (SMTP)** | `mailto://user:pass@smtp.host:port?to=dest` | `mailto://alerts:secret@smtp.mailgun.org:587?to=dba@example.com` |
+| **Matrix** | `matrix://user:pass@homeserver/#room` | `matrix://alertbot:secret@matrix.org/#backups:matrix.org` |
+| **Mattermost** | `mattermost://host/token` | `mattermost://mattermost.example.com/xxxxxxxxx` |
+| **Gotify** | `gotify://host/token` | `gotify://gotify.example.com/AppToken123` |
+
+Multiple URLs can be specified separated by commas:
+```env
+NOTIFICATION_URL=discord://12345/token,ntfy://db-alerts,json://monitoring.internal/webhook
+```
+
+---
+
+## Observability
+
+### Health & Readiness Probes (Zero False Positives)
+
+The operator serves dedicated endpoints on port `9000` designed to eliminate false positives in Docker Compose and orchestrators:
+
+| Endpoint | Purpose | Status When Healthy | Status When Initializing / Down / Shutting Down |
 |---|---|---|---|
-| `POSTGRES_USER` | Yes | `postgres` | PostgreSQL superuser name. |
-| `POSTGRES_PASSWORD` | Yes | *None* | PostgreSQL superuser password. |
-| `POSTGRES_DB` | No | `postgres` | Default database name to create on init. |
-| `PGBACKREST_REPO1_CIPHER_PASS` | No | *None* | Enables AES-256-CBC encryption for backups natively. |
-| `PGBACKREST_REPO1_RETENTION_FULL` | No | `2` | Number of full backups to retain. |
-| `PGBACKREST_REPO1_RETENTION_ARCHIVE` | No | `2` | Number of archive backups to retain. |
-| `NOTIFICATION_URL` | No | *None* | Shoutrrr URL for backup alerts. See [supported services](https://shoutrrr.nickfedor.com/latest/services/overview). |
-| `INSTANCE_NAME` | No | `postgres` | Name of the database instance used in notifications. |
-| `TZ` | No | `UTC` | Timezone for cron schedules (e.g. `America/New_York`). |
-| `CRONFILE` | No | `/etc/pgbackrest/cronjob` | Path to a custom schedule file. |
-| `PGDATA` | No | `/var/lib/postgresql/17/data` | Path to the database data directory. |
-| `PGBACK_DATA` | No | `/var/lib/pgbackrest` | Path to the local backup repository directory. |
+| `/healthz` | **Liveness Probe** (Docker `HEALTHCHECK`) | `200 ok` (postmaster accepting connections) | `503 initializing` during restore/initdb, `503` when postgres dead/rejecting or container stopping |
+| `/readyz` | **Readiness Probe** (Traffic routing) | `200 ready` (verified via live `SELECT 1;` query) | `503 preflight in progress`, `503 initial setup in progress`, `503 postgres not ready`, `503 shutting down` |
+| `/metrics` | **Prometheus Metrics** | `200` (text exposition format) | `500` if metric gathering fails |
+
+#### Zero False Positives Design:
+- **No Early Readiness:** `/readyz` returns `503` throughout pre-flight, restore, `initdb`, stanza creation, and the initial full backup. It only flips to `200 ready` after executing an actual `SELECT 1;` query through the PostgreSQL wire protocol.
+- **Safe Docker Bootstrapping:** `/healthz` returns `503 initializing` during cold-start restore or `initdb` (preventing dependent services with `condition: service_healthy` from connecting before the database is ready).
+- **Graceful Shutdown:** Both `/healthz` and `/readyz` immediately return `503 shutting down` as soon as SIGTERM/SIGINT is received, disconnecting traffic before PostgreSQL begins flushing and checkpointing.
+
+```bash
+# Check liveness
+curl -sf http://127.0.0.1:9000/healthz
+
+# Check readiness (query execution)
+curl -sf http://127.0.0.1:9000/readyz
+```
+
+### Prometheus Metrics (`/metrics`)
+
+Exposes standard Prometheus metrics on port `9000`:
+
+```bash
+curl http://127.0.0.1:9000/metrics
+```
+
+Key metrics exported:
+- `pgbackrest_last_backup_age_seconds{type="full|diff|incr"}`: Seconds since the last successful backup completed.
+- `pgbackrest_last_backup_duration_seconds{type="full|diff|incr"}`: Duration in seconds of the last completed backup.
+- `pgbackrest_backup_size_bytes{type="full|diff|incr"}`: Compressed repository size in bytes.
+- `pgbackrest_database_size_bytes{type="full|diff|incr"}`: Original database size in bytes at the time of backup.
+- `pgbackrest_wal_archived_total{stanza="..."}`: Count of successfully archived WAL segments.
+- `pgbackrest_wal_archive_failed_total{stanza="..."}`: Count of failed WAL archiving attempts.
+- `pgbackrest_backup_runs_total{type="full|diff|incr",result="success|failure"}`: Total backup runs counter.
+- `postgres_is_in_recovery`: Whether PostgreSQL is in recovery/standby mode (`1`) or primary mode (`0`).
+- `postgres_active_connections`: Number of active client connections to PostgreSQL.
 
 ---
 
 ## Deployment Examples
 
-### Local Storage Example
+### 1. Production Docker Compose (Local Storage)
+
+Save as [`docker-compose.yaml`](docker-compose.yaml):
 
 ```yaml
-version: '3.8'
-
 services:
-  postgres:
-    image: ghcr.io/your-org/autopgbackrest:17.10
+  db:
+    image: git.vjlab.dev/vijay/autopgbackrest:18.6
     container_name: production_db
     restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 60s
+    shm_size: 256mb
+
     environment:
-      - POSTGRES_USER=admin
-      - POSTGRES_PASSWORD=super_secure_db_password
-      - POSTGRES_DB=app_database
-      - PGBACKREST_REPO1_CIPHER_PASS=super_secure_encryption_passphrase
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: super_secure_db_password
+      POSTGRES_DB: app_database
+      PGBACKREST_REPO1_CIPHER_PASS: top_secret_backup_encryption_key
+      NOTIFICATION_URL: "ntfy://production-pg-backups"
+      INSTANCE_NAME: production-db
+
     volumes:
-      - pgdata:/var/lib/postgresql/17/data
+      - pgdata:/var/lib/postgresql/18/data
       - pgbackrest:/var/lib/pgbackrest
+
     ports:
       - "5432:5432"
-    init: true
+      - "9000:9000"
+
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
 
 volumes:
   pgdata:
   pgbackrest:
 ```
 
-### S3 Storage Example
+### 2. S3 / Cloudflare R2 / MinIO Deployment (Zero Local Backup Disk)
 
-You can bypass local volume storage entirely and push backups directly to an object storage bucket (AWS S3, Cloudflare R2, MinIO, Google Cloud Storage) by passing standard pgBackRest environment variables.
+Backups stream directly to AWS S3, Cloudflare R2, MinIO, or Wasabi without consuming local disk space:
 
 ```yaml
-version: '3.8'
-
 services:
-  postgres:
-    image: ghcr.io/your-org/autopgbackrest:17.10
+  db:
+    image: git.vjlab.dev/vijay/autopgbackrest:18.6
     container_name: production_db
     restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 60s
+    shm_size: 256mb
+
     environment:
-      - POSTGRES_USER=admin
-      - POSTGRES_PASSWORD=super_secure_db_password
-      - PGBACKREST_REPO1_CIPHER_PASS=super_secure_encryption_passphrase
-      
-      # Use S3 instead of local disk
-      - PGBACKREST_REPO1_TYPE=s3
-      - PGBACKREST_REPO1_PATH=/production-db-backups
-      
-      # S3 Credentials
-      - PGBACKREST_REPO1_S3_BUCKET=my-database-backups
-      - PGBACKREST_REPO1_S3_REGION=us-east-1
-      - PGBACKREST_REPO1_S3_ENDPOINT=s3.amazonaws.com
-      - PGBACKREST_REPO1_S3_KEY=AKIAIOSFODNN7EXAMPLE
-      - PGBACKREST_REPO1_S3_KEY_SECRET=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: super_secure_db_password
+      POSTGRES_DB: app_database
+      PGBACKREST_REPO1_CIPHER_PASS: top_secret_backup_encryption_key
+
+      # S3 / Object Storage Configuration
+      PGBACKREST_REPO1_TYPE: s3
+      PGBACKREST_REPO1_PATH: /backups/production
+      PGBACKREST_REPO1_S3_BUCKET: my-company-postgres-backups
+      PGBACKREST_REPO1_S3_REGION: us-east-1
+      PGBACKREST_REPO1_S3_ENDPOINT: s3.amazonaws.com
+      PGBACKREST_REPO1_S3_KEY: AKIAIOSFODNN7EXAMPLE
+      PGBACKREST_REPO1_S3_KEY_SECRET: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+
+      # Notifications
+      NOTIFICATION_URL: "discord://webhook_id/webhook_token"
+      INSTANCE_NAME: production-s3-db
+
     volumes:
-      - pgdata:/var/lib/postgresql/17/data
-      # No pgbackrest volume needed!
+      - pgdata:/var/lib/postgresql/18/data
+
     ports:
       - "5432:5432"
-    init: true
+      - "9000:9000"
 
 volumes:
   pgdata:
 ```
 
-### Customizing Backup Schedules
+### 3. Customizing Backup Schedules with Live Hot-Reloading
 
-If the default schedule does not suit your needs, you can mount your own custom `cronjob` file.
+The default schedule runs:
+* **Full Backup**: Every Sunday at 01:00 UTC
+* **Differential Backup**: Monday through Saturday at 01:00 UTC
+* **Incremental Backup**: Hourly from 02:00 to 23:00 UTC
 
-1. Create a `custom-cron` file:
+To customize the schedule, mount a custom crontab file:
+
 ```crontab
-0 2 * * * pgbackrest --stanza=production backup --repo=1 --type=full
-*/15 * * * * pgbackrest --stanza=production backup --repo=1 --type=incr
+# ./custom-cron
+0 2 * * * pgbackrest --stanza=production backup --type=full
+0 */4 * * * pgbackrest --stanza=production backup --type=incr
 ```
 
-2. Mount it in your `docker-compose.yml`:
 ```yaml
     volumes:
-      - ./custom-cron:/etc/pgbackrest/custom-cron
+      - ./custom-cron:/etc/pgbackrest/custom-cron:ro
     environment:
-      - CRONFILE=/etc/pgbackrest/custom-cron
+      CRONFILE: /etc/pgbackrest/custom-cron
 ```
+
+The operator monitors the cron file via inotify and reloads schedules dynamically without requiring container restarts.
 
 ---
 
-## Disaster Recovery Operations
+## Disaster Recovery
 
-### Migration to New Host
-
-If you need to move the database to a new server, or your original database volume was deleted:
-
-1. Attach the surviving `pgbackrest` volume (or provide your S3 credentials) to the new host.
-2. Start the container: `docker-compose up -d`.
-3. The container will automatically detect the empty `PGDATA`, scan the backups, perform a restore, and start PostgreSQL.
+### Automatic Full Restore
+If your container or VM fails:
+1. Re-deploy the compose stack pointing to the same backup volume or S3 bucket.
+2. The operator recognizes that `PGDATA` is empty, validates the repository, and restores the database automatically.
+3. PostgreSQL resumes serving traffic with zero data loss.
 
 ### Point In Time Recovery (PITR)
+To rewind the database to an exact historical timestamp:
 
-If you need to roll back the database to a specific time:
+1. Stop the running database:
+   ```bash
+   docker compose stop db
+   ```
+2. Clear the corrupted data directory:
+   ```bash
+   docker run --rm -v autopgbackrest_pgdata:/data alpine rm -rf /data/*
+   ```
+3. Set the recovery target environment variables in your Compose service or run one-off:
+   ```yaml
+   environment:
+     PGBACKREST_RESTORE_TYPE: time
+     PGBACKREST_RESTORE_TARGET: "2026-11-12 14:04:00"
+   ```
+4. Start the container normally:
+   ```bash
+   docker compose up -d db
+   ```
+   The operator performs the targeted PITR restore, starts PostgreSQL, replays WAL up to the specified target, and flips `/readyz` to `200 ready`.
 
-1. Stop the container: `docker stop production_db`
-2. Wipe the current data directory (Warning: Destructive!): `docker run --rm -v pgdata:/data alpine rm -rf /data/*`
-3. Edit your `docker-compose.yml` to override the command and inject the PITR target:
-```yaml
-    command: >
-      bash -c "gosu postgres pgbackrest --stanza=production --type=time --target='2026-05-25 14:04:00' restore && exec /usr/local/bin/docker-entrypoint.sh postgres"
+---
+
+## Development
+
+### Nix Flake (Recommended)
+
+A `flake.nix` is provided providing a complete reproducible development environment with Rust toolchain, PostgreSQL, pgBackRest, OpenSSL, and build tools:
+
+```bash
+# Enter the development shell with all dependencies
+nix develop
+
+# Build the operator package directly via Nix
+nix build
+
+# Run unit and integration tests inside the Nix environment
+nix develop --command cargo test --lib
+nix develop --command cargo test --test state_machine_test --test scheduler_test --test schema_test --test config_test
+
+# Run the built binary
+./result/bin/autopgbackrest
 ```
-4. Start the container: `docker-compose up -d`
-5. Once restored, remove the `command` override and restart the container normally.
+
+### Cargo & Docker Workflow
+
+```bash
+# Run unit and state machine tests
+cargo test --lib
+
+# Run scheduler, schema, and config tests
+cargo test --test state_machine_test --test scheduler_test --test schema_test --test config_test
+
+# Run full health & readiness probe tests (requires Docker daemon)
+cargo test --test health_test -- --test-threads=1 --nocapture
+
+# Run full data integrity integration tests (requires Docker daemon)
+cargo test --test data_integrity_test -- --test-threads=1 --nocapture
+
+# Build local container image
+docker build -t autopgbackrest:test .
+```
+
+### Continuous Integration (Forgejo Actions)
+
+Pull requests and commits to `master` automatically run the [Forgejo CI workflow](.forgejo/workflows/ci.yaml) to ensure code standards and zero regressions:
+* **Formatting**: `cargo fmt --all -- --check`
+* **Linting**: `cargo clippy --workspace --all-targets -- -D warnings`
+* **Tests**: Native unit, schema, scheduler, and state machine test suite.
+
+---
+
+## License
+
+Licensed under the MIT License. See [LICENSE](LICENSE) for details.

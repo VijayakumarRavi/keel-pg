@@ -44,13 +44,9 @@ jobs:
           fi
 
       - name: Install Rust stable toolchain
-        uses: https://github.com/dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Enable Rust caching
-        uses: https://github.com/Swatinem/rust-cache@v2
-        continue-on-error: true
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal --component rustfmt,clippy
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - name: Verify Code Formatting
         run: cargo fmt --all -- --check

@@ -30,12 +30,9 @@ tokio-cron-scheduler = "0.13"
 
 # HTTP server for /healthz + /metrics
 axum = { version = "0.7", features = ["tokio"] }
-tower = "0.4"
-tower-http = { version = "0.5", features = ["trace"] }
 
 # HTTP client for notifications & webhooks (mercurio: 150+ services Apprise-compatible)
 mercurio = { version = "0.2", default-features = false, features = ["all-services", "transport-tokio", "bundle-certificates"] }
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 
 # Structured logging
 tracing = "0.1"
@@ -59,9 +56,6 @@ uuid = { version = "1", features = ["v4"] }
 
 # Prometheus metrics
 prometheus = { version = "0.13", features = ["process"] }
-
-# Backoff for retries
-backoff = { version = "0.4", features = ["tokio"] }
 
 [dev-dependencies]
 tokio-test = "0.4"

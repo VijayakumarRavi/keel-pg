@@ -33,31 +33,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install system dependencies (OpenSSL & pkg-config)
-        run: |
-          if command -v sudo >/dev/null 2>&1; then
-            sudo apt-get update && \
-              sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
-          else
-            apt-get update && \
-              apt-get install -y --no-install-recommends pkg-config libssl-dev
-          fi
-
-      - name: Install Rust stable toolchain
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal --component rustfmt,clippy
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-
       - name: Verify Code Formatting
-        run: cargo fmt --all -- --check
+        run: |
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            rust:bookworm bash -e -c "
+              rustup component add rustfmt >/dev/null 2>&1
+              cargo fmt --all -- --check
+            "
 
       - name: Run Clippy Linter
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            -v "autopgbackrest-cargo-cache:/usr/local/cargo/registry" \
+            -v "autopgbackrest-cargo-git:/usr/local/cargo/git" \
+            -v "autopgbackrest-cargo-target:/workspace/target" \
+            -w /workspace \
+            rust:bookworm bash -e -c "
+              rustup component add clippy >/dev/null 2>&1
+              cargo clippy --workspace --all-targets -- -D warnings
+            "
 
       - name: Run Native Test Suite
         run: |
-          cargo test --lib \
-            --test config_test \
-            --test schema_test \
-            --test scheduler_test \
-            --test state_machine_test
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            -v "autopgbackrest-cargo-cache:/usr/local/cargo/registry" \
+            -v "autopgbackrest-cargo-git:/usr/local/cargo/git" \
+            -v "autopgbackrest-cargo-target:/workspace/target" \
+            -w /workspace \
+            rust:bookworm cargo test --lib \
+              --test config_test \
+              --test schema_test \
+              --test scheduler_test \
+              --test state_machine_test

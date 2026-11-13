@@ -44,12 +44,12 @@ jobs:
           fi
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: https://github.com/dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Enable Rust caching
-        uses: Swatinem/rust-cache@v2
+        uses: https://github.com/Swatinem/rust-cache@v2
         continue-on-error: true
 
       - name: Verify Code Formatting

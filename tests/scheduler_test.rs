@@ -94,3 +94,54 @@ fn test_parse_schedule_field_preserved_exactly() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].schedule, "30 4 1,15 * 5");
 }
+
+#[tokio::test]
+async fn test_build_scheduler_with_telemetry_cache() {
+    use autopgbackrest::scheduler::build_scheduler;
+    use autopgbackrest::server::TelemetryCache;
+
+    let f = write_cronfile(
+        "0 1 * * 0 /usr/local/bin/run-backup.sh full\n\
+         0 2 * * * /usr/local/bin/run-backup.sh incr\n",
+    );
+    let entries = parse_cronfile(f.path()).unwrap();
+    let cache = TelemetryCache::new();
+
+    let sched = build_scheduler(
+        &entries,
+        "production".to_string(),
+        None,
+        "test-instance",
+        3,
+        &[1, 2],
+        None,
+        Some(cache),
+    )
+    .await;
+
+    assert!(
+        sched.is_ok(),
+        "build_scheduler should succeed with TelemetryCache"
+    );
+}
+
+#[tokio::test]
+async fn test_build_scheduler_empty_entries() {
+    use autopgbackrest::scheduler::build_scheduler;
+    use autopgbackrest::server::TelemetryCache;
+
+    let cache = TelemetryCache::new();
+    let sched = build_scheduler(
+        &[],
+        "production".to_string(),
+        None,
+        "test-instance",
+        3,
+        &[1],
+        None,
+        Some(cache),
+    )
+    .await;
+
+    assert!(sched.is_ok(), "empty entries should succeed and not crash");
+}

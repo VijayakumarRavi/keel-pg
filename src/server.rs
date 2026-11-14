@@ -10,8 +10,9 @@
 //! | `/readyz`   | GET    | 200 once the operator has finished pre-flight |
 //! | `/metrics`  | GET    | Prometheus text exposition format             |
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Router};
 use prometheus::{
@@ -24,20 +25,167 @@ use tracing::{error, info};
 use crate::postgres::probe;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Shared state
+// Shared state & In-Memory Telemetry Cache
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Latest recorded telemetry metrics for a given backup type and repository.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BackupRecord {
+    pub timestamp: u64,
+    pub duration_secs: f64,
+    pub size_bytes: Option<i64>,
+    pub repo_size_bytes: Option<i64>,
+}
+
+/// Thread-safe in-memory cache for pgBackRest backup metadata.
+///
+/// Populated once at boot time from existing repository stanzas and updated
+/// on backup completion events. Eliminates the need for periodic `pgbackrest info`
+/// subprocess execution.
+#[derive(Clone, Default)]
+pub struct TelemetryCache {
+    // Key: (backup_type, repo_id), e.g. ("full", 1)
+    records: Arc<RwLock<HashMap<(String, u8), BackupRecord>>>,
+}
+
+impl TelemetryCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a completed backup result.
+    pub fn record_backup(
+        &self,
+        result: &crate::pgbackrest::client::BackupResult,
+        fallback_repo: u8,
+    ) {
+        let repo = result.repo.unwrap_or(fallback_repo);
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let record = BackupRecord {
+            timestamp: now,
+            duration_secs: result.duration.as_secs_f64(),
+            size_bytes: result.database_size,
+            repo_size_bytes: result.repo_size,
+        };
+        if let Ok(mut records) = self.records.write() {
+            records.insert((result.backup_type.to_string(), repo), record);
+        }
+    }
+
+    /// Update cache entries from `pgbackrest info` output for a specific repository.
+    pub fn update_from_info(
+        &self,
+        stanzas: &[crate::pgbackrest::schema::StanzaInfo],
+        stanza_name: &str,
+        repo: u8,
+    ) {
+        let Some(stanza) = stanzas.iter().find(|s| s.name == stanza_name) else {
+            return;
+        };
+
+        let mut updates: HashMap<String, BackupRecord> = HashMap::new();
+        for b in &stanza.backup {
+            let type_str = b.backup_type.to_string();
+            let timestamp = b.timestamp.stop.max(0) as u64;
+            let duration_secs = b.timestamp.duration_secs() as f64;
+            let size_bytes = b.info.size;
+            let repo_size_bytes = b.info.repository.size;
+
+            let candidate = BackupRecord {
+                timestamp,
+                duration_secs,
+                size_bytes,
+                repo_size_bytes,
+            };
+
+            // Keep the most recent backup of this type
+            match updates.get(&type_str) {
+                Some(existing) if existing.timestamp >= candidate.timestamp => {}
+                _ => {
+                    updates.insert(type_str, candidate);
+                }
+            }
+        }
+
+        if let Ok(mut records) = self.records.write() {
+            for (type_str, record) in updates {
+                records.insert((type_str, repo), record);
+            }
+        }
+    }
+
+    /// Refresh Prometheus gauges at scrape time.
+    ///
+    /// Computes dynamic age (`now - timestamp`) and sets gauges for all cached records.
+    pub fn refresh_metrics(&self, metrics: &Metrics) {
+        let Ok(records) = self.records.read() else {
+            return;
+        };
+
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+
+        for ((backup_type, repo), record) in records.iter() {
+            let repo_str = repo.to_string();
+            let labels = [backup_type.as_str(), repo_str.as_str()];
+
+            let age_secs = if record.timestamp > 0 && now >= record.timestamp {
+                (now - record.timestamp) as f64
+            } else {
+                0.0
+            };
+
+            metrics
+                .last_backup_timestamp_seconds
+                .with_label_values(&labels)
+                .set(record.timestamp as f64);
+
+            metrics
+                .last_backup_age_secs
+                .with_label_values(&labels)
+                .set(age_secs);
+
+            metrics
+                .last_backup_duration_secs
+                .with_label_values(&labels)
+                .set(record.duration_secs);
+
+            if let Some(sz) = record.size_bytes {
+                metrics
+                    .database_size_bytes
+                    .with_label_values(&labels)
+                    .set(sz);
+            }
+
+            if let Some(repo_sz) = record.repo_size_bytes {
+                metrics
+                    .backup_size_bytes
+                    .with_label_values(&labels)
+                    .set(repo_sz);
+            }
+        }
+    }
+
+    /// Return a copy of cached records (useful for inspection or testing).
+    #[must_use]
+    pub fn get_records(&self) -> HashMap<(String, u8), BackupRecord> {
+        self.records.read().map(|r| r.clone()).unwrap_or_default()
+    }
+}
 
 /// Metrics collected by the operator and updated from the scheduler / stats tasks.
 #[derive(Clone)]
 pub struct Metrics {
-    /// Seconds since the last successful backup (per type: full/diff/incr).
+    /// Seconds since the last successful backup completed (labels: ["type", "repo"]).
     pub last_backup_age_secs: GaugeVec,
-    /// Duration of the last successful backup in seconds (per type).
+    /// Duration of the last successful backup in seconds (labels: ["type", "repo"]).
     pub last_backup_duration_secs: GaugeVec,
-    /// Actual compressed size of the backup in bytes.
+    /// Actual compressed size of the backup repository in bytes (labels: ["type", "repo"]).
     pub backup_size_bytes: IntGaugeVec,
-    /// Original database size in bytes at the time of backup.
+    /// Database size in bytes at the time of backup (labels: ["type", "repo"]).
     pub database_size_bytes: IntGaugeVec,
+    /// Epoch timestamp in seconds of the last successful backup (labels: ["type", "repo"]).
+    pub last_backup_timestamp_seconds: GaugeVec,
     /// Total number of WAL archive failures (monotonically increasing).
     pub wal_archive_failed_total: IntGaugeVec,
     /// Total number of successful WAL archives.
@@ -56,22 +204,27 @@ impl Metrics {
             last_backup_age_secs: register_gauge_vec!(
                 "pgbackrest_last_backup_age_seconds",
                 "Seconds since the last successful backup completed",
-                &["type"]
+                &["type", "repo"]
             )?,
             last_backup_duration_secs: register_gauge_vec!(
                 "pgbackrest_last_backup_duration_seconds",
                 "Duration in seconds of the last completed backup",
-                &["type"]
+                &["type", "repo"]
             )?,
             backup_size_bytes: register_int_gauge_vec!(
                 "pgbackrest_backup_size_bytes",
                 "Actual compressed size of the backup repository in bytes",
-                &["type"]
+                &["type", "repo"]
             )?,
             database_size_bytes: register_int_gauge_vec!(
                 "pgbackrest_database_size_bytes",
                 "Database size in bytes at the time of backup",
-                &["type"]
+                &["type", "repo"]
+            )?,
+            last_backup_timestamp_seconds: register_gauge_vec!(
+                "pgbackrest_last_backup_timestamp_seconds",
+                "Epoch timestamp in seconds of the last completed backup",
+                &["type", "repo"]
             )?,
             wal_archive_failed_total: register_int_gauge_vec!(
                 "pgbackrest_wal_archive_failed_total",
@@ -148,6 +301,8 @@ impl ServerConfig {
 #[derive(Clone)]
 struct AppState {
     config: ServerConfig,
+    metrics: Metrics,
+    cache: TelemetryCache,
     /// Set to true once pre-flight (state machine + restore) is complete.
     preflight_done: Arc<AtomicBool>,
     /// Set to true once PostgreSQL is up, stanza is verified, and initial backup done.
@@ -167,6 +322,8 @@ struct AppState {
 /// or if an unrecoverable server I/O error occurs.
 pub async fn serve(
     config: ServerConfig,
+    metrics: Metrics,
+    cache: TelemetryCache,
     preflight_done: Arc<AtomicBool>,
     setup_done: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
@@ -174,6 +331,8 @@ pub async fn serve(
     let listen_addr = config.listen_addr.clone();
     let state = AppState {
         config,
+        metrics,
+        cache,
         preflight_done,
         setup_done,
         shutdown: shutdown.clone(),
@@ -282,8 +441,11 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-/// Prometheus metrics.
-async fn metrics_handler(_state: State<AppState>) -> impl IntoResponse {
+/// Prometheus metrics handler: dynamically refreshes backup age and timestamp metrics from
+/// cache before serializing.
+async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    state.cache.refresh_metrics(&state.metrics);
+
     let encoder = TextEncoder::new();
     let metric_families = prometheus::gather();
     let mut buffer = Vec::new();
@@ -295,4 +457,148 @@ async fn metrics_handler(_state: State<AppState>) -> impl IntoResponse {
         StatusCode::OK,
         String::from_utf8(buffer).unwrap_or_default(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pgbackrest::client::BackupResult;
+    use crate::pgbackrest::schema::{
+        BackupInfo, BackupInfoSize, BackupTimestamp, BackupType, RepoInfo, RepoSize, StanzaInfo,
+        StanzaStatus,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn test_telemetry_cache_record_and_get() {
+        let cache = TelemetryCache::new();
+        assert!(cache.get_records().is_empty());
+
+        let res = BackupResult {
+            stanza: "production".into(),
+            repo: Some(1),
+            backup_type: BackupType::Full,
+            duration: Duration::from_secs(42),
+            database_size: Some(1_000_000),
+            repo_size: Some(250_000),
+            output: "backup ok".into(),
+        };
+
+        cache.record_backup(&res, 1);
+        let records = cache.get_records();
+        assert_eq!(records.len(), 1);
+
+        let record = records.get(&("full".into(), 1)).unwrap();
+        assert_eq!(record.duration_secs, 42.0);
+        assert_eq!(record.size_bytes, Some(1_000_000));
+        assert_eq!(record.repo_size_bytes, Some(250_000));
+        assert!(record.timestamp > 0);
+    }
+
+    #[test]
+    fn test_telemetry_cache_update_from_info() {
+        let cache = TelemetryCache::new();
+
+        let stanzas = vec![StanzaInfo {
+            name: "production".into(),
+            status: StanzaStatus {
+                code: 0,
+                message: "ok".into(),
+            },
+            backup: vec![
+                BackupInfo {
+                    label: "20260101-010000F".into(),
+                    backup_type: BackupType::Full,
+                    timestamp: BackupTimestamp {
+                        start: 1700000000,
+                        stop: 1700000060,
+                    },
+                    info: BackupInfoSize {
+                        repository: RepoSize {
+                            size: Some(300_000),
+                            size_delta: Some(300_000),
+                        },
+                        size: Some(1_200_000),
+                        size_delta: Some(1_200_000),
+                    },
+                    prior: None,
+                    reference: None,
+                },
+                BackupInfo {
+                    label: "20260101-020000D".into(),
+                    backup_type: BackupType::Diff,
+                    timestamp: BackupTimestamp {
+                        start: 1700003600,
+                        stop: 1700003630,
+                    },
+                    info: BackupInfoSize {
+                        repository: RepoSize {
+                            size: Some(50_000),
+                            size_delta: Some(50_000),
+                        },
+                        size: Some(1_250_000),
+                        size_delta: Some(50_000),
+                    },
+                    prior: Some("20260101-010000F".into()),
+                    reference: Some(vec!["20260101-010000F".into()]),
+                },
+            ],
+            db: vec![],
+            repo: vec![RepoInfo {
+                cipher: Some("none".into()),
+                key: 1,
+                status: Some(StanzaStatus {
+                    code: 0,
+                    message: "ok".into(),
+                }),
+            }],
+        }];
+
+        cache.update_from_info(&stanzas, "production", 1);
+        let records = cache.get_records();
+        assert_eq!(records.len(), 2);
+
+        let full = records.get(&("full".into(), 1)).unwrap();
+        assert_eq!(full.timestamp, 1700000060);
+        assert_eq!(full.duration_secs, 60.0);
+        assert_eq!(full.size_bytes, Some(1_200_000));
+        assert_eq!(full.repo_size_bytes, Some(300_000));
+
+        let diff = records.get(&("diff".into(), 1)).unwrap();
+        assert_eq!(diff.timestamp, 1700003630);
+        assert_eq!(diff.duration_secs, 30.0);
+        assert_eq!(diff.size_bytes, Some(1_250_000));
+        assert_eq!(diff.repo_size_bytes, Some(50_000));
+    }
+
+    #[test]
+    fn test_telemetry_cache_refresh_metrics() {
+        let cache = TelemetryCache::new();
+        let res1 = BackupResult {
+            stanza: "production".into(),
+            repo: Some(1),
+            backup_type: BackupType::Full,
+            duration: Duration::from_secs(10),
+            database_size: Some(500_000),
+            repo_size: Some(100_000),
+            output: "ok".into(),
+        };
+        let res2 = BackupResult {
+            stanza: "production".into(),
+            repo: Some(2),
+            backup_type: BackupType::Full,
+            duration: Duration::from_secs(20),
+            database_size: Some(500_000),
+            repo_size: Some(95_000),
+            output: "ok".into(),
+        };
+
+        cache.record_backup(&res1, 1);
+        cache.record_backup(&res2, 2);
+
+        let records = cache.get_records();
+        assert_eq!(records.len(), 2);
+        assert!(records.contains_key(&("full".into(), 1)));
+        assert!(records.contains_key(&("full".into(), 2)));
+    }
 }

@@ -207,6 +207,7 @@ async fn run() -> Result<()> {
     let preflight_done = Arc::new(AtomicBool::new(false));
     let setup_done = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let telemetry_cache = server::TelemetryCache::new();
 
     // ── 10. Metrics ───────────────────────────────────────────────────────────
     let metrics = Metrics::new().context("failed to initialise Prometheus metrics")?;
@@ -218,22 +219,29 @@ async fn run() -> Result<()> {
         .wal_archive_failed_total
         .with_label_values(&[&cfg.pgbackrest_stanza])
         .set(0);
-    metrics
-        .last_backup_age_secs
-        .with_label_values(&["full"])
-        .set(0.0);
-    metrics
-        .last_backup_duration_secs
-        .with_label_values(&["full"])
-        .set(0.0);
-    metrics
-        .backup_size_bytes
-        .with_label_values(&["full"])
-        .set(0);
-    metrics
-        .database_size_bytes
-        .with_label_values(&["full"])
-        .set(0);
+    for repo in &cfg.configured_repos() {
+        let repo_str = repo.to_string();
+        metrics
+            .last_backup_age_secs
+            .with_label_values(&["full", &repo_str])
+            .set(0.0);
+        metrics
+            .last_backup_duration_secs
+            .with_label_values(&["full", &repo_str])
+            .set(0.0);
+        metrics
+            .backup_size_bytes
+            .with_label_values(&["full", &repo_str])
+            .set(0);
+        metrics
+            .database_size_bytes
+            .with_label_values(&["full", &repo_str])
+            .set(0);
+        metrics
+            .last_backup_timestamp_seconds
+            .with_label_values(&["full", &repo_str])
+            .set(0.0);
+    }
     metrics.postgres_is_in_recovery.set(0);
     metrics.postgres_active_connections.set(0);
 
@@ -243,8 +251,10 @@ async fn run() -> Result<()> {
         let pf = preflight_done.clone();
         let sd = setup_done.clone();
         let srx = shutdown_rx.clone();
+        let m = metrics.clone();
+        let cache = telemetry_cache.clone();
         tokio::spawn(async move {
-            if let Err(e) = server::serve(server_cfg, pf, sd, srx).await {
+            if let Err(e) = server::serve(server_cfg, m, cache, pf, sd, srx).await {
                 error!(error = %e, "HTTP server exited with error");
             }
         });
@@ -286,6 +296,7 @@ async fn run() -> Result<()> {
         let initial_state = detection.state.clone();
         let configured_repos = cfg.configured_repos();
         let metrics = metrics.clone();
+        let cache = telemetry_cache.clone();
 
         tokio::spawn(async move {
             // Wait until postgres is accepting connections.
@@ -333,6 +344,28 @@ async fn run() -> Result<()> {
             }
 
             info!("PostgreSQL is fully ready — executing post-start stanza setup");
+
+            // Query pgBackRest info once on startup after PostgreSQL is ready to populate the cache
+            for repo in &configured_repos {
+                match pgbr::info_repo(Some(&stanza), Some(*repo)).await {
+                    Ok(stanzas) => {
+                        cache.update_from_info(&stanzas, &stanza, *repo);
+                        info!(
+                            stanza = %stanza,
+                            repo = *repo,
+                            "populated telemetry cache from pgbackrest info"
+                        );
+                    }
+                    Err(e) => {
+                        debug!(
+                            stanza = %stanza,
+                            repo = *repo,
+                            error = %e,
+                            "could not query pgbackrest info on startup (may be fresh empty repo)"
+                        );
+                    }
+                }
+            }
 
             match initial_state {
                 state::ContainerState::EmptyStanzaFound { backup_count } => {
@@ -396,6 +429,7 @@ async fn run() -> Result<()> {
                                     duration = ?result.duration,
                                     "initial backup completed"
                                 );
+                                cache.record_backup(&result, repo);
                                 metrics
                                     .backup_runs_total
                                     .with_label_values(&["full", "success"])
@@ -500,6 +534,7 @@ async fn run() -> Result<()> {
         cfg.notification_retries,
         cfg.configured_repos(),
         Some(metrics.clone()),
+        Some(telemetry_cache.clone()),
     )
     .await
     .context("failed to start cron scheduler")?;
@@ -526,85 +561,65 @@ async fn run() -> Result<()> {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        // Query latest backup ages and sizes from pgBackRest info (restricted to local repo 1 to avoid S3 API churn)
-                        if let Ok(stanzas) = pgbr::info_repo(Some(&stanza), Some(1)).await {
-                            if let Some(s) = stanzas.iter().find(|s| s.name == stanza) {
-                                for b in &s.backup {
-                                    let age = b.timestamp.age_secs() as f64;
-                                    let duration = b.timestamp.duration_secs() as f64;
-                                    let type_str = b.backup_type.to_string();
-                                    metrics.last_backup_age_secs.with_label_values(&[&type_str]).set(age);
-                                    metrics.last_backup_duration_secs.with_label_values(&[&type_str]).set(duration);
-                                    if let Some(sz) = b.info.size {
-                                        metrics.database_size_bytes.with_label_values(&[&type_str]).set(sz);
-                                    }
-                                    if let Some(repo_sz) = b.info.repository.size {
-                                        metrics.backup_size_bytes.with_label_values(&[&type_str]).set(repo_sz);
-                                    }
-                                }
-                            }
-                        }
-
-                        // Query PostgreSQL pg_stat_archiver
-                        if let Ok(archiver) = postgres::stats::archiver_stats(
+                        // Query consolidated PostgreSQL telemetry in a single lightweight execution
+                        // with strict statement and connection timeouts. Never runs pgbackrest subprocesses.
+                        match postgres::stats::collect_engine_stats(
                             &host,
                             port,
                             &user,
                             &database,
                             password.as_deref(),
                         ).await {
-                            metrics.wal_archived_total.with_label_values(&[&stanza]).set(archiver.archived_count);
-                            metrics.wal_archive_failed_total.with_label_values(&[&stanza]).set(archiver.failed_count);
+                            Ok(stats) => {
+                                metrics
+                                    .wal_archived_total
+                                    .with_label_values(&[&stanza])
+                                    .set(stats.archiver.archived_count);
+                                metrics
+                                    .wal_archive_failed_total
+                                    .with_label_values(&[&stanza])
+                                    .set(stats.archiver.failed_count);
+                                metrics
+                                    .postgres_is_in_recovery
+                                    .set(if stats.is_in_recovery { 1 } else { 0 });
+                                metrics
+                                    .postgres_active_connections
+                                    .set(stats.active_connections);
 
-                            if first_archiver_poll {
-                                last_archiver_failed = archiver.failed_count;
-                                first_archiver_poll = false;
-                            } else if archiver.failed_count > last_archiver_failed {
-                                let delta = archiver.failed_count - last_archiver_failed;
-                                last_archiver_failed = archiver.failed_count;
-                                warn!(
-                                    stanza = %stanza,
-                                    failed_total = archiver.failed_count,
-                                    delta,
-                                    "WAL archiving failure detected in pg_stat_archiver"
+                                if first_archiver_poll {
+                                    last_archiver_failed = stats.archiver.failed_count;
+                                    first_archiver_poll = false;
+                                } else if stats.archiver.failed_count > last_archiver_failed {
+                                    let delta = stats.archiver.failed_count - last_archiver_failed;
+                                    last_archiver_failed = stats.archiver.failed_count;
+                                    warn!(
+                                        stanza = %stanza,
+                                        failed_total = stats.archiver.failed_count,
+                                        delta,
+                                        "WAL archiving failure detected in pg_stat_archiver"
+                                    );
+                                    if let Some(ref url) = notification_url {
+                                        let _ = notify::send_wal_archive_failure(
+                                            url,
+                                            &instance_name,
+                                            &stanza,
+                                            stats.archiver.failed_count,
+                                            stats.archiver.last_failed_time.as_deref(),
+                                            notification_retries,
+                                        )
+                                        .await;
+                                    }
+                                } else if stats.archiver.failed_count < last_archiver_failed {
+                                    // PostgreSQL stats were reset or database restarted — re-sync baseline
+                                    last_archiver_failed = stats.archiver.failed_count;
+                                }
+                            }
+                            Err(e) => {
+                                debug!(
+                                    error = %e,
+                                    "postgres telemetry collection failed or timed out — skipping this tick"
                                 );
-                                if let Some(ref url) = notification_url {
-                                    let _ = notify::send_wal_archive_failure(
-                                        url,
-                                        &instance_name,
-                                        &stanza,
-                                        archiver.failed_count,
-                                        archiver.last_failed_time.as_deref(),
-                                        notification_retries,
-                                    )
-                                    .await;
-                                }
-                            } else if archiver.failed_count < last_archiver_failed {
-                                // PostgreSQL stats were reset or database restarted — re-sync baseline
-                                last_archiver_failed = archiver.failed_count;
                             }
-                        }
-
-                        // Query recovery status
-                        if let Ok(in_recovery) = postgres::stats::is_in_recovery(
-                            &host,
-                            port,
-                            &user,
-                            &database,
-                            password.as_deref(),
-                        ).await {
-                            metrics.postgres_is_in_recovery.set(if in_recovery { 1 } else { 0 });
-                        }
-
-                        // Query active connection count
-                        if let Ok(conns) = postgres::stats::active_connections(
-                            &host,
-                            port,
-                            &user,
-                            &database,
-                            password.as_deref(),
-                        ).await {
-                            metrics.postgres_active_connections.set(conns);
                         }
                     }
                     _ = shutdown.changed() => {

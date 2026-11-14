@@ -125,6 +125,7 @@ pub fn parse_cronfile(path: &Path) -> Result<Vec<CronEntry>> {
 ///
 /// Spawns a background task that watches the file for changes and rebuilds
 /// the schedule on modification.
+#[allow(clippy::too_many_arguments)]
 pub async fn start(
     cronfile: PathBuf,
     stanza: String,
@@ -133,6 +134,7 @@ pub async fn start(
     notification_retries: u32,
     configured_repos: Vec<u8>,
     metrics: Option<crate::server::Metrics>,
+    cache: Option<crate::server::TelemetryCache>,
 ) -> Result<()> {
     // Initial load.
     let entries = parse_cronfile(&cronfile).unwrap_or_else(|e| {
@@ -142,6 +144,7 @@ pub async fn start(
 
     let repos = configured_repos.clone();
     let m_init = metrics.clone();
+    let c_init = cache.clone();
     let sched = Arc::new(Mutex::new(
         build_scheduler(
             &entries,
@@ -151,6 +154,7 @@ pub async fn start(
             notification_retries,
             &repos,
             m_init,
+            c_init,
         )
         .await?,
     ));
@@ -223,6 +227,7 @@ pub async fn start(
                 notification_retries,
                 &repos,
                 metrics.clone(),
+                cache.clone(),
             )
             .await
             {
@@ -242,7 +247,8 @@ pub async fn start(
 }
 
 /// Build a fresh [`JobScheduler`] from the given entries.
-async fn build_scheduler(
+#[allow(clippy::too_many_arguments)]
+pub async fn build_scheduler(
     entries: &[CronEntry],
     stanza: String,
     notification_url: Option<String>,
@@ -250,6 +256,7 @@ async fn build_scheduler(
     notification_retries: u32,
     configured_repos: &[u8],
     metrics: Option<crate::server::Metrics>,
+    cache: Option<crate::server::TelemetryCache>,
 ) -> Result<JobScheduler> {
     let sched = JobScheduler::new()
         .await
@@ -276,6 +283,7 @@ async fn build_scheduler(
         let entry_repo = entry.repo;
         let active_repos = repos_list.clone();
         let job_metrics = metrics.clone();
+        let job_cache = cache.clone();
 
         // tokio-cron-scheduler uses quartz-style 7-field OR standard 5-field.
         // We use the 5-field form with a leading `0` second field.
@@ -289,6 +297,7 @@ async fn build_scheduler(
             let lock = job_lock.clone();
             let repos = active_repos.clone();
             let m = job_metrics.clone();
+            let c = job_cache.clone();
 
             Box::pin(async move {
                 let Ok(_guard) = lock.try_lock() else {
@@ -322,6 +331,9 @@ async fn build_scheduler(
                                         duration = ?result.duration,
                                         "backup completed successfully"
                                     );
+                                    if let Some(ref cache) = c {
+                                        cache.record_backup(&result, repo.unwrap_or(1));
+                                    }
                                     if let Some(ref metrics) = m {
                                         metrics
                                             .backup_runs_total

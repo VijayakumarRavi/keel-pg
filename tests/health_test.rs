@@ -288,6 +288,16 @@ fn test_metrics_contains_pgbackrest_backup_age_after_backup() {
         "metrics should include pgbackrest_last_backup_age_seconds after a backup: {}",
         body
     );
+    assert!(
+        body.contains("pgbackrest_last_backup_timestamp_seconds"),
+        "metrics should include pgbackrest_last_backup_timestamp_seconds after a backup: {}",
+        body
+    );
+    assert!(
+        body.contains(r#"repo="1""#) || body.contains("repo="),
+        "metrics should include repo label: {}",
+        body
+    );
 
     stop_container(name);
 }
@@ -417,4 +427,118 @@ fn test_readyz_and_healthz_no_false_positives_during_init() {
     );
 
     stop_container(name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_in_process_metrics_endpoint_with_telemetry_cache() {
+    use autopgbackrest::pgbackrest::client::BackupResult;
+    use autopgbackrest::pgbackrest::schema::BackupType;
+    use autopgbackrest::server::{serve, Metrics, ServerConfig, TelemetryCache};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    let metrics = Metrics::new().unwrap();
+    let cache = TelemetryCache::new();
+
+    let res_repo1 = BackupResult {
+        stanza: "production".into(),
+        repo: Some(1),
+        backup_type: BackupType::Full,
+        duration: Duration::from_secs(45),
+        database_size: Some(12_345_678),
+        repo_size: Some(2_345_678),
+        output: "ok".into(),
+    };
+    let res_repo2 = BackupResult {
+        stanza: "production".into(),
+        repo: Some(2),
+        backup_type: BackupType::Diff,
+        duration: Duration::from_secs(12),
+        database_size: Some(12_500_000),
+        repo_size: Some(500_000),
+        output: "ok".into(),
+    };
+
+    cache.record_backup(&res_repo1, 1);
+    cache.record_backup(&res_repo2, 2);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let config = ServerConfig {
+        listen_addr: format!("127.0.0.1:{}", port),
+        postgres_host: "127.0.0.1".into(),
+        postgres_port: 5432,
+        postgres_user: "postgres".into(),
+        postgres_database: "postgres".into(),
+        postgres_password: None,
+    };
+
+    let pf = Arc::new(AtomicBool::new(true));
+    let sd = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = watch::channel(false);
+
+    let server_task = tokio::spawn(serve(config, metrics, cache, pf, sd, rx));
+
+    // Wait for the HTTP server to bind
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let curl_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("curl")
+            .args([
+                "-s",
+                "--connect-timeout",
+                "2",
+                &format!("http://127.0.0.1:{}/metrics", port),
+            ])
+            .output(),
+    )
+    .await
+    .expect("curl request timed out")
+    .expect("curl execution failed");
+
+    let body = String::from_utf8_lossy(&curl_res.stdout).into_owned();
+
+    assert!(
+        body.contains("pgbackrest_last_backup_timestamp_seconds{repo=\"1\",type=\"full\"}"),
+        "body: {}",
+        body
+    );
+    assert!(
+        body.contains("pgbackrest_last_backup_timestamp_seconds{repo=\"2\",type=\"diff\"}"),
+        "body: {}",
+        body
+    );
+    assert!(
+        body.contains("pgbackrest_last_backup_age_seconds{repo=\"1\",type=\"full\"}"),
+        "body: {}",
+        body
+    );
+    assert!(
+        body.contains("pgbackrest_last_backup_duration_seconds{repo=\"1\",type=\"full\"} 45"),
+        "body: {}",
+        body
+    );
+    assert!(
+        body.contains("pgbackrest_backup_size_bytes{repo=\"1\",type=\"full\"} 2345678"),
+        "body: {}",
+        body
+    );
+    assert!(
+        body.contains("pgbackrest_database_size_bytes{repo=\"1\",type=\"full\"} 12345678"),
+        "body: {}",
+        body
+    );
+    assert!(
+        body.contains("pgbackrest_backup_size_bytes{repo=\"2\",type=\"diff\"} 500000"),
+        "body: {}",
+        body
+    );
+
+    let _ = tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
 }

@@ -16,6 +16,8 @@ pub struct StanzaInfo {
     pub backup: Vec<BackupInfo>,
     #[serde(default)]
     pub db: Vec<DbInfo>,
+    #[serde(default)]
+    pub repo: Vec<RepoInfo>,
 }
 
 impl StanzaInfo {
@@ -55,7 +57,13 @@ impl StanzaStatus {
     /// Status code 6 = "missing stanza path" (stanza never created).
     #[must_use]
     pub fn is_missing(&self) -> bool {
-        self.code == 6
+        self.code == 6 || self.code == 1
+    }
+
+    /// Returns `true` if the status code represents a benign uninitialized or empty state.
+    #[must_use]
+    pub fn is_clean_empty(&self) -> bool {
+        self.code == 0 || self.code == 1 || self.code == 5 || self.code == 6
     }
 }
 
@@ -152,6 +160,16 @@ pub struct DbInfo {
     pub version: Option<String>,
 }
 
+/// Repository status entry within a stanza.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RepoInfo {
+    pub key: i32,
+    #[serde(default)]
+    pub cipher: Option<String>,
+    #[serde(default)]
+    pub status: Option<StanzaStatus>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +218,9 @@ mod tests {
         assert_eq!(latest.label, "20240101-120000F");
         assert_eq!(latest.backup_type, BackupType::Full);
         assert_eq!(latest.timestamp.duration_secs(), 60);
+        assert_eq!(stanza.repo.len(), 1);
+        assert_eq!(stanza.repo[0].key, 1);
+        assert_eq!(stanza.repo[0].cipher.as_deref(), Some("none"));
     }
 
     #[test]

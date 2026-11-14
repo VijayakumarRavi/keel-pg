@@ -51,7 +51,7 @@ impl FromStr for RepoType {
             "gcs" => Ok(Self::Gcs),
             "azure" => Ok(Self::Azure),
             other => bail!(
-                "invalid PGBACKREST_REPO1_TYPE '{}', expected 'posix', 's3', 'gcs', or 'azure'",
+                "invalid repository type '{}', expected 'posix', 's3', 'gcs', or 'azure'",
                 other
             ),
         }
@@ -99,7 +99,7 @@ impl FromStr for CipherType {
             "none" => Ok(Self::None),
             "aes-256-cbc" => Ok(Self::Aes256Cbc),
             other => bail!(
-                "invalid PGBACKREST_REPO1_CIPHER_TYPE '{}', expected 'none' or 'aes-256-cbc'",
+                "invalid cipher type '{}', expected 'none' or 'aes-256-cbc'",
                 other
             ),
         }
@@ -147,7 +147,7 @@ impl FromStr for S3UriStyle {
             "host" => Ok(Self::Host),
             "path" => Ok(Self::Path),
             other => bail!(
-                "invalid PGBACKREST_REPO1_S3_URI_STYLE '{}', expected 'host' or 'path'",
+                "invalid S3 URI style '{}', expected 'host' or 'path'",
                 other
             ),
         }
@@ -273,6 +273,41 @@ pub struct Config {
     /// S3 verify TLS (`y` or `n`).
     pub pgbackrest_repo1_s3_verify_tls: Option<String>,
 
+    // ── pgBackRest Repo 2 (Remote Object Store / Secondary POSIX) ─────────────
+    /// Repository 2 type (`posix`, `s3`, `gcs`, `azure`).
+    pub pgbackrest_repo2_type: Option<RepoType>,
+    /// Repository 2 path.
+    pub pgbackrest_repo2_path: Option<String>,
+    /// Repository 2 encryption passphrase.
+    pub pgbackrest_repo2_cipher_pass: Option<String>,
+    /// Repository 2 cipher type (default: `aes-256-cbc` when cipher_pass is set, else `none`).
+    pub pgbackrest_repo2_cipher_type: Option<CipherType>,
+    /// Repository 2 full backup retention count.
+    pub pgbackrest_repo2_retention_full: Option<u32>,
+    /// Repository 2 archive retention count.
+    pub pgbackrest_repo2_retention_archive: Option<u32>,
+    /// Repository 2 differential backup retention count.
+    pub pgbackrest_repo2_retention_diff: Option<u32>,
+    /// Repository 2 S3 bucket name.
+    pub pgbackrest_repo2_s3_bucket: Option<String>,
+    /// Repository 2 S3 endpoint hostname.
+    pub pgbackrest_repo2_s3_endpoint: Option<String>,
+    /// Repository 2 S3 region.
+    pub pgbackrest_repo2_s3_region: Option<String>,
+    /// Repository 2 S3 access key.
+    pub pgbackrest_repo2_s3_key: Option<String>,
+    /// Repository 2 S3 secret access key.
+    pub pgbackrest_repo2_s3_key_secret: Option<String>,
+    /// Repository 2 S3 session token.
+    pub pgbackrest_repo2_s3_token: Option<String>,
+    /// Repository 2 S3 URI style (`host` or `path`).
+    pub pgbackrest_repo2_s3_uri_style: Option<S3UriStyle>,
+    /// Repository 2 S3 verify TLS (`y` or `n`).
+    pub pgbackrest_repo2_s3_verify_tls: Option<String>,
+
+    /// Explicit repository to restore from (`1` or `2`).
+    pub pgbackrest_restore_repo: Option<u8>,
+
     // ── Scheduler ────────────────────────────────────────────────────────────
     /// Path to the crontab file (default: `/etc/pgbackrest/cronjob`).
     pub cronfile: PathBuf,
@@ -365,6 +400,64 @@ impl std::fmt::Debug for Config {
                 "pgbackrest_repo1_s3_verify_tls",
                 &self.pgbackrest_repo1_s3_verify_tls,
             )
+            .field("pgbackrest_repo2_type", &self.pgbackrest_repo2_type)
+            .field("pgbackrest_repo2_path", &self.pgbackrest_repo2_path)
+            .field(
+                "pgbackrest_repo2_cipher_pass",
+                &self
+                    .pgbackrest_repo2_cipher_pass
+                    .as_ref()
+                    .map(|_| "********"),
+            )
+            .field(
+                "pgbackrest_repo2_cipher_type",
+                &self.pgbackrest_repo2_cipher_type,
+            )
+            .field(
+                "pgbackrest_repo2_retention_full",
+                &self.pgbackrest_repo2_retention_full,
+            )
+            .field(
+                "pgbackrest_repo2_retention_archive",
+                &self.pgbackrest_repo2_retention_archive,
+            )
+            .field(
+                "pgbackrest_repo2_retention_diff",
+                &self.pgbackrest_repo2_retention_diff,
+            )
+            .field(
+                "pgbackrest_repo2_s3_bucket",
+                &self.pgbackrest_repo2_s3_bucket,
+            )
+            .field(
+                "pgbackrest_repo2_s3_endpoint",
+                &self.pgbackrest_repo2_s3_endpoint,
+            )
+            .field(
+                "pgbackrest_repo2_s3_region",
+                &self.pgbackrest_repo2_s3_region,
+            )
+            .field("pgbackrest_repo2_s3_key", &self.pgbackrest_repo2_s3_key)
+            .field(
+                "pgbackrest_repo2_s3_key_secret",
+                &self
+                    .pgbackrest_repo2_s3_key_secret
+                    .as_ref()
+                    .map(|_| "********"),
+            )
+            .field(
+                "pgbackrest_repo2_s3_token",
+                &self.pgbackrest_repo2_s3_token.as_ref().map(|_| "********"),
+            )
+            .field(
+                "pgbackrest_repo2_s3_uri_style",
+                &self.pgbackrest_repo2_s3_uri_style,
+            )
+            .field(
+                "pgbackrest_repo2_s3_verify_tls",
+                &self.pgbackrest_repo2_s3_verify_tls,
+            )
+            .field("pgbackrest_restore_repo", &self.pgbackrest_restore_repo)
             .field("cronfile", &self.cronfile)
             .field(
                 "notification_url",
@@ -439,12 +532,18 @@ impl Config {
             .unwrap_or_else(|_| "2".into())
             .parse::<u32>()
             .context("PGBACKREST_REPO1_RETENTION_FULL must be a positive integer")?;
+        if pgbackrest_repo1_retention_full == 0 {
+            bail!("PGBACKREST_REPO1_RETENTION_FULL must be at least 1");
+        }
 
         let pgbackrest_repo1_retention_archive =
             std::env::var("PGBACKREST_REPO1_RETENTION_ARCHIVE")
                 .unwrap_or_else(|_| "2".into())
                 .parse::<u32>()
                 .context("PGBACKREST_REPO1_RETENTION_ARCHIVE must be a positive integer")?;
+        if pgbackrest_repo1_retention_archive == 0 {
+            bail!("PGBACKREST_REPO1_RETENTION_ARCHIVE must be at least 1");
+        }
 
         let pgbackrest_repo1_retention_diff = std::env::var("PGBACKREST_REPO1_RETENTION_DIFF")
             .ok()
@@ -453,6 +552,9 @@ impl Config {
                     .context("PGBACKREST_REPO1_RETENTION_DIFF must be a positive integer")
             })
             .transpose()?;
+        if let Some(0) = pgbackrest_repo1_retention_diff {
+            bail!("PGBACKREST_REPO1_RETENTION_DIFF must be at least 1");
+        }
 
         let pgbackrest_repo1_s3_bucket = std::env::var("PGBACKREST_REPO1_S3_BUCKET").ok();
         let pgbackrest_repo1_s3_endpoint = std::env::var("PGBACKREST_REPO1_S3_ENDPOINT").ok();
@@ -489,6 +591,130 @@ impl Config {
             .transpose()?;
 
         let pgbackrest_repo1_s3_verify_tls = std::env::var("PGBACKREST_REPO1_S3_VERIFY_TLS").ok();
+
+        // ── Repo 2 parsing ───────────────────────────────────────────────────
+        let pgbackrest_repo2_s3_bucket = std::env::var("PGBACKREST_REPO2_S3_BUCKET").ok();
+        let pgbackrest_repo2_path = std::env::var("PGBACKREST_REPO2_PATH").ok();
+
+        let pgbackrest_repo2_type = match std::env::var("PGBACKREST_REPO2_TYPE") {
+            Ok(val) => Some(val.parse::<RepoType>()?),
+            Err(_) => {
+                if pgbackrest_repo2_s3_bucket.is_some() {
+                    Some(RepoType::S3)
+                } else if pgbackrest_repo2_path.is_some() {
+                    Some(RepoType::Posix)
+                } else {
+                    None
+                }
+            }
+        };
+
+        let pgbackrest_repo2_cipher_pass = std::env::var("PGBACKREST_REPO2_CIPHER_PASS")
+            .ok()
+            .or_else(|| {
+                std::env::var("PGBACKREST_REPO2_CIPHER_PASS_FILE")
+                    .ok()
+                    .and_then(|path| {
+                        std::fs::read_to_string(path)
+                            .ok()
+                            .map(|s| s.trim_end().to_string())
+                    })
+            });
+
+        let pgbackrest_repo2_cipher_type = match std::env::var("PGBACKREST_REPO2_CIPHER_TYPE") {
+            Ok(val) => Some(val.parse::<CipherType>()?),
+            Err(_) => {
+                if pgbackrest_repo2_cipher_pass.is_some() {
+                    Some(CipherType::Aes256Cbc)
+                } else if pgbackrest_repo2_type.is_some() {
+                    Some(CipherType::None)
+                } else {
+                    None
+                }
+            }
+        };
+
+        let pgbackrest_repo2_retention_full = std::env::var("PGBACKREST_REPO2_RETENTION_FULL")
+            .ok()
+            .map(|s| {
+                s.parse::<u32>()
+                    .context("PGBACKREST_REPO2_RETENTION_FULL must be a positive integer")
+            })
+            .transpose()?;
+        if let Some(0) = pgbackrest_repo2_retention_full {
+            bail!("PGBACKREST_REPO2_RETENTION_FULL must be at least 1");
+        }
+
+        let pgbackrest_repo2_retention_archive =
+            std::env::var("PGBACKREST_REPO2_RETENTION_ARCHIVE")
+                .ok()
+                .map(|s| {
+                    s.parse::<u32>()
+                        .context("PGBACKREST_REPO2_RETENTION_ARCHIVE must be a positive integer")
+                })
+                .transpose()?;
+        if let Some(0) = pgbackrest_repo2_retention_archive {
+            bail!("PGBACKREST_REPO2_RETENTION_ARCHIVE must be at least 1");
+        }
+
+        let pgbackrest_repo2_retention_diff = std::env::var("PGBACKREST_REPO2_RETENTION_DIFF")
+            .ok()
+            .map(|s| {
+                s.parse::<u32>()
+                    .context("PGBACKREST_REPO2_RETENTION_DIFF must be a positive integer")
+            })
+            .transpose()?;
+        if let Some(0) = pgbackrest_repo2_retention_diff {
+            bail!("PGBACKREST_REPO2_RETENTION_DIFF must be at least 1");
+        }
+
+        let pgbackrest_repo2_s3_endpoint = std::env::var("PGBACKREST_REPO2_S3_ENDPOINT").ok();
+        let pgbackrest_repo2_s3_region = std::env::var("PGBACKREST_REPO2_S3_REGION").ok();
+        let pgbackrest_repo2_s3_key = std::env::var("PGBACKREST_REPO2_S3_KEY").ok();
+        let pgbackrest_repo2_s3_key_secret = std::env::var("PGBACKREST_REPO2_S3_KEY_SECRET")
+            .ok()
+            .or_else(|| {
+                std::env::var("PGBACKREST_REPO2_S3_KEY_SECRET_FILE")
+                    .ok()
+                    .and_then(|path| {
+                        std::fs::read_to_string(path)
+                            .ok()
+                            .map(|s| s.trim_end().to_string())
+                    })
+            });
+        let pgbackrest_repo2_s3_token = std::env::var("PGBACKREST_REPO2_S3_TOKEN").ok();
+        let pgbackrest_repo2_s3_uri_style = std::env::var("PGBACKREST_REPO2_S3_URI_STYLE")
+            .ok()
+            .map(|s| s.parse::<S3UriStyle>())
+            .transpose()?;
+        let pgbackrest_repo2_s3_verify_tls = std::env::var("PGBACKREST_REPO2_S3_VERIFY_TLS").ok();
+
+        let pgbackrest_restore_repo = match std::env::var("PGBACKREST_RESTORE_REPO") {
+            Ok(val) => {
+                let r = val
+                    .parse::<u8>()
+                    .context("PGBACKREST_RESTORE_REPO must be 1 or 2")?;
+                if r != 1 && r != 2 {
+                    bail!("invalid PGBACKREST_RESTORE_REPO '{}', expected 1 or 2", r);
+                }
+                Some(r)
+            }
+            Err(_) => None,
+        };
+
+        // Export secret variables to process environment so subprocesses (pgbackrest / archive_command) inherit them
+        if let Some(ref p) = pgbackrest_repo1_cipher_pass {
+            unsafe { std::env::set_var("PGBACKREST_REPO1_CIPHER_PASS", p) };
+        }
+        if let Some(ref p) = pgbackrest_repo2_cipher_pass {
+            unsafe { std::env::set_var("PGBACKREST_REPO2_CIPHER_PASS", p) };
+        }
+        if let Some(ref s) = pgbackrest_repo1_s3_key_secret {
+            unsafe { std::env::set_var("PGBACKREST_REPO1_S3_KEY_SECRET", s) };
+        }
+        if let Some(ref s) = pgbackrest_repo2_s3_key_secret {
+            unsafe { std::env::set_var("PGBACKREST_REPO2_S3_KEY_SECRET", s) };
+        }
 
         let pg_readiness_timeout_secs = std::env::var("PG_READINESS_TIMEOUT_SECS")
             .unwrap_or_else(|_| "120".into())
@@ -542,6 +768,22 @@ impl Config {
             pgbackrest_repo1_s3_token,
             pgbackrest_repo1_s3_uri_style,
             pgbackrest_repo1_s3_verify_tls,
+            pgbackrest_repo2_type,
+            pgbackrest_repo2_path,
+            pgbackrest_repo2_cipher_pass,
+            pgbackrest_repo2_cipher_type,
+            pgbackrest_repo2_retention_full,
+            pgbackrest_repo2_retention_archive,
+            pgbackrest_repo2_retention_diff,
+            pgbackrest_repo2_s3_bucket,
+            pgbackrest_repo2_s3_endpoint,
+            pgbackrest_repo2_s3_region,
+            pgbackrest_repo2_s3_key,
+            pgbackrest_repo2_s3_key_secret,
+            pgbackrest_repo2_s3_token,
+            pgbackrest_repo2_s3_uri_style,
+            pgbackrest_repo2_s3_verify_tls,
+            pgbackrest_restore_repo,
             cronfile: std::env::var("CRONFILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("/etc/pgbackrest/cronjob")),
@@ -581,6 +823,24 @@ impl Config {
             }
         } else {
             None
+        }
+    }
+
+    /// Returns `true` if a secondary repository (Repo 2) is configured.
+    #[must_use]
+    pub fn is_repo2_enabled(&self) -> bool {
+        self.pgbackrest_repo2_type.is_some()
+            || self.pgbackrest_repo2_s3_bucket.is_some()
+            || self.pgbackrest_repo2_path.is_some()
+    }
+
+    /// Returns the list of active repository indexes (e.g. `[1]` or `[1, 2]`).
+    #[must_use]
+    pub fn configured_repos(&self) -> Vec<u8> {
+        if self.is_repo2_enabled() {
+            vec![1, 2]
+        } else {
+            vec![1]
         }
     }
 }
@@ -716,6 +976,77 @@ mod tests {
                 Some("aws_secret_key_from_file")
             );
             assert_eq!(cfg.pgbackrest_repo1_retention_diff, Some(7));
+        });
+    }
+
+    #[test]
+    fn test_repo2_configuration_and_secret_file() {
+        use std::io::Write;
+        let mut cipher_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(cipher_file, "repo2_pass\n").unwrap();
+        let cipher_path = cipher_file.path().to_str().unwrap().to_string();
+
+        let mut s3_secret_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(s3_secret_file, "repo2_secret").unwrap();
+        let s3_secret_path = s3_secret_file.path().to_str().unwrap().to_string();
+
+        let vars: HashMap<&str, &str> = [
+            ("PGBACKREST_REPO2_TYPE", "s3"),
+            ("PGBACKREST_REPO2_S3_BUCKET", "backup-bucket"),
+            ("PGBACKREST_REPO2_S3_ENDPOINT", "s3.example.com"),
+            ("PGBACKREST_REPO2_S3_REGION", "us-west-2"),
+            ("PGBACKREST_REPO2_S3_KEY", "my_s3_key"),
+            (
+                "PGBACKREST_REPO2_S3_KEY_SECRET_FILE",
+                s3_secret_path.as_str(),
+            ),
+            ("PGBACKREST_REPO2_CIPHER_PASS_FILE", cipher_path.as_str()),
+            ("PGBACKREST_REPO2_RETENTION_FULL", "4"),
+            ("PGBACKREST_REPO2_RETENTION_ARCHIVE", "4"),
+            ("PGBACKREST_REPO2_RETENTION_DIFF", "14"),
+            ("PGBACKREST_RESTORE_REPO", "2"),
+        ]
+        .into();
+
+        with_env(vars, || {
+            let cfg = Config::from_env().unwrap();
+            assert!(cfg.is_repo2_enabled());
+            assert_eq!(cfg.configured_repos(), vec![1, 2]);
+            assert_eq!(cfg.pgbackrest_repo2_type, Some(RepoType::S3));
+            assert_eq!(
+                cfg.pgbackrest_repo2_s3_bucket.as_deref(),
+                Some("backup-bucket")
+            );
+            assert_eq!(
+                cfg.pgbackrest_repo2_s3_endpoint.as_deref(),
+                Some("s3.example.com")
+            );
+            assert_eq!(cfg.pgbackrest_repo2_s3_region.as_deref(), Some("us-west-2"));
+            assert_eq!(cfg.pgbackrest_repo2_s3_key.as_deref(), Some("my_s3_key"));
+            assert_eq!(
+                cfg.pgbackrest_repo2_s3_key_secret.as_deref(),
+                Some("repo2_secret")
+            );
+            assert_eq!(
+                cfg.pgbackrest_repo2_cipher_pass.as_deref(),
+                Some("repo2_pass")
+            );
+            assert_eq!(
+                cfg.pgbackrest_repo2_cipher_type,
+                Some(CipherType::Aes256Cbc)
+            );
+            assert_eq!(cfg.pgbackrest_repo2_retention_full, Some(4));
+            assert_eq!(cfg.pgbackrest_repo2_retention_archive, Some(4));
+            assert_eq!(cfg.pgbackrest_repo2_retention_diff, Some(14));
+            assert_eq!(cfg.pgbackrest_restore_repo, Some(2));
+        });
+    }
+
+    #[test]
+    fn test_invalid_restore_repo_is_error() {
+        let vars: HashMap<&str, &str> = [("PGBACKREST_RESTORE_REPO", "3")].into();
+        with_env(vars, || {
+            assert!(Config::from_env().is_err());
         });
     }
 }

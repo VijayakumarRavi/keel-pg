@@ -38,27 +38,32 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-app}
       PGPORT: 5432
 
-      # ── pgBackRest Core Configuration ───────────────────────────────────────
+      # ── pgBackRest Repo 1 (Local POSIX Volume for Near-Instant Restore) ─────
       PGBACKREST_STANZA: ${PGBACKREST_STANZA:-production}
       PGBACKREST_REPO1_TYPE: ${PGBACKREST_REPO1_TYPE:-posix}
+      PGBACKREST_REPO1_PATH: ${PGBACKREST_REPO1_PATH:-/var/lib/pgbackrest}
       PGBACKREST_REPO1_RETENTION_FULL: ${PGBACKREST_REPO1_RETENTION_FULL:-2}
       PGBACKREST_REPO1_RETENTION_ARCHIVE: ${PGBACKREST_REPO1_RETENTION_ARCHIVE:-2}
       # PGBACKREST_REPO1_RETENTION_DIFF: ${PGBACKREST_REPO1_RETENTION_DIFF:-}
-
-      # ── Optional: At-Rest Backup Encryption (AES-256) ───────────────────────
-      # When PGBACKREST_REPO1_CIPHER_PASS is supplied, cipher type defaults to aes-256-cbc.
       # PGBACKREST_REPO1_CIPHER_PASS: ${PGBACKREST_REPO1_CIPHER_PASS:-}
 
-      # ── Optional: S3 / Cloudflare R2 / MinIO Remote Storage ─────────────────
-      # Switch PGBACKREST_REPO1_TYPE to 's3' and configure credentials below:
-      # PGBACKREST_REPO1_TYPE: s3
-      # PGBACKREST_REPO1_PATH: /backups/production
-      # PGBACKREST_REPO1_S3_BUCKET: my-postgres-backups
-      # PGBACKREST_REPO1_S3_ENDPOINT: s3.amazonaws.com
-      # PGBACKREST_REPO1_S3_REGION: us-east-1
-      # PGBACKREST_REPO1_S3_KEY: ${AWS_ACCESS_KEY_ID:-}
-      # PGBACKREST_REPO1_S3_KEY_SECRET: ${AWS_SECRET_ACCESS_KEY:-}
-      # PGBACKREST_REPO1_S3_URI_STYLE: host # Use 'path' for MinIO or Ceph
+      # ── pgBackRest Repo 2 (Offsite S3 / Cloudflare R2 / MinIO Remote Storage)
+      # Enables automated dual-repository mirroring and offsite disaster recovery:
+      # PGBACKREST_REPO2_TYPE: s3
+      # PGBACKREST_REPO2_PATH: /backups/production
+      # PGBACKREST_REPO2_S3_BUCKET: ${AWS_S3_BUCKET:-my-postgres-backups}
+      # PGBACKREST_REPO2_S3_ENDPOINT: ${AWS_S3_ENDPOINT:-s3.amazonaws.com}
+      # PGBACKREST_REPO2_S3_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      # PGBACKREST_REPO2_S3_KEY: ${AWS_ACCESS_KEY_ID:-}
+      # PGBACKREST_REPO2_S3_KEY_SECRET: ${AWS_SECRET_ACCESS_KEY:-}
+      # PGBACKREST_REPO2_S3_URI_STYLE: host # Use 'path' for MinIO or Ceph
+      # PGBACKREST_REPO2_RETENTION_FULL: 2
+      # PGBACKREST_REPO2_RETENTION_ARCHIVE: 2
+      # PGBACKREST_REPO2_CIPHER_PASS: ${PGBACKREST_REPO2_CIPHER_PASS:-}
+
+      # ── Auto-Restore Repository Preference ──────────────────────────────────
+      # 1 = Prefer local Repo1; 2 = Prefer remote Repo2 (auto-fallback if preferred is empty)
+      # PGBACKREST_RESTORE_REPO: 1
 
       # ── Alerting & Multi-Service Notifications (Mercurio) ───────────────────
       # Supports 150+ services: discord://, telegram://, slack://, ntfy://, mailto://, json://

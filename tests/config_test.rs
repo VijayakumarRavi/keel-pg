@@ -148,3 +148,62 @@ fn test_custom_http_listen_addr() {
         assert_eq!(cfg.http_listen_addr, "127.0.0.1:8080");
     });
 }
+
+#[test]
+fn test_repo2_config_parsed() {
+    with_env(
+        &[
+            ("PGBACKREST_REPO2_TYPE", "s3"),
+            ("PGBACKREST_REPO2_S3_BUCKET", "prod-backups"),
+            ("PGBACKREST_REPO2_S3_REGION", "eu-central-1"),
+            ("PGBACKREST_RESTORE_REPO", "1"),
+        ],
+        || {
+            let cfg = Config::from_env().unwrap();
+            assert!(cfg.is_repo2_enabled());
+            assert_eq!(cfg.pgbackrest_repo2_type.as_ref().unwrap(), &"s3");
+            assert_eq!(
+                cfg.pgbackrest_repo2_s3_bucket.as_deref(),
+                Some("prod-backups")
+            );
+            assert_eq!(
+                cfg.pgbackrest_repo2_s3_region.as_deref(),
+                Some("eu-central-1")
+            );
+            assert_eq!(cfg.pgbackrest_restore_repo, Some(1));
+        },
+    );
+}
+
+#[test]
+fn test_invalid_restore_repo() {
+    with_env(&[("PGBACKREST_RESTORE_REPO", "9")], || {
+        assert!(Config::from_env().is_err());
+    });
+}
+
+#[test]
+fn test_zero_retention_is_error() {
+    with_env(&[("PGBACKREST_REPO1_RETENTION_FULL", "0")], || {
+        assert!(Config::from_env().is_err());
+    });
+    with_env(&[("PGBACKREST_REPO1_RETENTION_ARCHIVE", "0")], || {
+        assert!(Config::from_env().is_err());
+    });
+    with_env(&[("PGBACKREST_REPO1_RETENTION_DIFF", "0")], || {
+        assert!(Config::from_env().is_err());
+    });
+}
+
+#[test]
+fn test_zero_retention_repo2_is_error() {
+    with_env(&[("PGBACKREST_REPO2_RETENTION_FULL", "0")], || {
+        assert!(Config::from_env().is_err());
+    });
+    with_env(&[("PGBACKREST_REPO2_RETENTION_ARCHIVE", "0")], || {
+        assert!(Config::from_env().is_err());
+    });
+    with_env(&[("PGBACKREST_REPO2_RETENTION_DIFF", "0")], || {
+        assert!(Config::from_env().is_err());
+    });
+}

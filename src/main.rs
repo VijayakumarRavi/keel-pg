@@ -96,31 +96,107 @@ async fn run() -> Result<()> {
     generate_ssl_cert(&cfg)?;
 
     // ── 6. Pre-flight state machine ──────────────────────────────────────────
-    let container_state = state::detect(
+    let detection = state::detect_cluster(
         &cfg.pgdata,
         std::path::Path::new(&cfg.pgbackrest_repo1_path),
         &cfg.pgbackrest_stanza,
+        cfg.pgbackrest_restore_repo,
+        cfg.is_repo2_enabled(),
     )
     .await
     .context("state detection failed")?;
 
-    info!(state = %container_state, "pre-flight state detected");
-    state::decide(&container_state)?; // crashes on safety-violating states
+    info!(
+        state = %detection.state,
+        target_repo = ?detection.target_repo,
+        interrupted = detection.restore_interrupted,
+        "pre-flight state detected"
+    );
+    state::decide(&detection.state)?; // crashes on safety-violating states
 
     // ── 7. Restore (if needed) ───────────────────────────────────────────────
     if matches!(
-        container_state,
+        detection.state,
         state::ContainerState::EmptyStanzaFound { .. }
     ) {
-        info!(stanza = %cfg.pgbackrest_stanza, "initiating automatic restore");
-        pgbr::restore(&cfg.pgbackrest_stanza, true, cfg.restore_target())
-            .await
-            .context("RESTORE FAILED — crashing to prevent starting on partial data")?;
-        info!("restore completed successfully");
+        let target_repo = detection.target_repo;
+        let restore_target = cfg.restore_target();
+        info!(
+            stanza = %cfg.pgbackrest_stanza,
+            target_repo = ?target_repo,
+            "initiating automatic restore"
+        );
+
+        if let Some(ref url) = cfg.notification_url {
+            let _ = notify::send_restore_start(
+                url,
+                &cfg.instance_name,
+                &cfg.pgbackrest_stanza,
+                target_repo,
+                restore_target.as_ref(),
+                cfg.notification_retries,
+            )
+            .await;
+        }
+
+        // Write sentinel before restore begins
+        let sentinel_path = cfg.pgdata.join(".autopgbackrest_restore_in_progress");
+        std::fs::write(&sentinel_path, "restore in progress")
+            .context("failed to write restore sentinel")?;
+
+        let start_time = std::time::Instant::now();
+        match pgbr::restore(
+            &cfg.pgbackrest_stanza,
+            target_repo,
+            true,
+            restore_target.clone(),
+        )
+        .await
+        {
+            Ok(()) => {
+                let duration = start_time.elapsed();
+                let _ = std::fs::remove_file(&sentinel_path);
+                info!(?duration, "restore completed successfully");
+                if let Some(ref url) = cfg.notification_url {
+                    let _ = notify::send_restore_success(
+                        url,
+                        &cfg.instance_name,
+                        &cfg.pgbackrest_stanza,
+                        target_repo,
+                        restore_target.as_ref(),
+                        duration,
+                        cfg.notification_retries,
+                    )
+                    .await;
+                }
+            }
+            Err(e) => {
+                error!(
+                    error = %e,
+                    "RESTORE FAILED — crashing to prevent starting on partial data"
+                );
+                if let Some(ref url) = cfg.notification_url {
+                    let _ = notify::send_restore_failure(
+                        url,
+                        &cfg.instance_name,
+                        &cfg.pgbackrest_stanza,
+                        target_repo,
+                        restore_target.as_ref(),
+                        &e,
+                        cfg.notification_retries,
+                    )
+                    .await;
+                }
+                bail!(
+                    "RESTORE FAILED — crashing to prevent starting on partial data: {:#}",
+                    e
+                );
+            }
+        }
     }
 
     // ── 8. Configuration files & hooks ──────────────────────────────────────
-    if matches!(container_state, state::ContainerState::EmptyRepoEmpty) {
+    if matches!(detection.state, state::ContainerState::EmptyRepoEmpty) {
         write_initdb_hook(&cfg)?;
     } else {
         ensure_postgresql_config(&cfg)?;
@@ -207,7 +283,8 @@ async fn run() -> Result<()> {
         let retries = cfg.notification_retries;
         let stx = shutdown_tx.clone();
         let sd = setup_done.clone();
-        let initial_state = container_state.clone();
+        let initial_state = detection.state.clone();
+        let configured_repos = cfg.configured_repos();
         let metrics = metrics.clone();
 
         tokio::spawn(async move {
@@ -280,84 +357,49 @@ async fn run() -> Result<()> {
                         }
                     }
                     if !check_ok {
+                        let err = anyhow::anyhow!("pgbackrest check failed after restore");
                         error!(stanza = %stanza, "pgbackrest check failed after restore — crashing container");
+                        if let Some(ref u) = url {
+                            let _ =
+                                notify::send_check_failure(u, &instance, &stanza, &err, retries)
+                                    .await;
+                        }
                         let _ = stx.send(true);
                         std::process::exit(1);
                     }
                     sd.store(true, Ordering::SeqCst);
                 }
                 state::ContainerState::EmptyRepoEmpty => {
-                    info!(stanza = %stanza, "fresh cluster — creating stanza and triggering initial backup");
+                    info!(
+                        stanza = %stanza,
+                        "fresh cluster — creating stanza and triggering initial backup for configured repos"
+                    );
                     if let Err(e) = pgbr::stanza_create(&stanza).await {
-                        error!(error = %e, stanza = %stanza, "stanza creation failed — crashing container");
+                        error!(
+                            error = %e,
+                            stanza = %stanza,
+                            "stanza creation failed — crashing container"
+                        );
                         let _ = stx.send(true);
                         std::process::exit(1);
                     }
-                    info!(stanza = %stanza, "stanza created — triggering initial full backup");
-                    match pgbr::backup(&stanza, BackupType::Full).await {
-                        Ok(result) => {
-                            info!(duration = ?result.duration, "initial backup completed");
-                            metrics
-                                .backup_runs_total
-                                .with_label_values(&["full", "success"])
-                                .inc();
-                            sd.store(true, Ordering::SeqCst);
-                            if let Some(ref url) = url {
-                                let _ =
-                                    notify::send_success(url, &instance, &result, retries).await;
-                            }
-                        }
-                        Err(e) => {
-                            metrics
-                                .backup_runs_total
-                                .with_label_values(&["full", "failure"])
-                                .inc();
-                            error!(error = %e, "initial backup failed — crashing container");
-                            if let Some(ref url) = url {
-                                let _ = notify::send_failure(
-                                    url,
-                                    &instance,
-                                    &BackupType::Full,
-                                    &e,
-                                    retries,
-                                )
-                                .await;
-                            }
-                            let _ = stx.send(true);
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                state::ContainerState::DataPresent => {
-                    info!(stanza = %stanza, "existing PGDATA — verifying stanza");
-                    let mut check_ok = false;
-                    let check_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                    while tokio::time::Instant::now() < check_deadline {
-                        if pgbr::check(&stanza).await.is_ok() {
-                            check_ok = true;
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    if check_ok {
-                        info!(stanza = %stanza, "stanza is healthy");
-                        sd.store(true, Ordering::SeqCst);
-                    } else {
-                        warn!(stanza = %stanza, "stanza check failed — attempting stanza-create");
-                        if let Err(e) = pgbr::stanza_create(&stanza).await {
-                            error!(error = %e, stanza = %stanza, "stanza creation failed — crashing container");
-                            let _ = stx.send(true);
-                            std::process::exit(1);
-                        }
-                        info!(stanza = %stanza, "stanza created — triggering initial full backup");
-                        match pgbr::backup(&stanza, BackupType::Full).await {
+                    for repo in configured_repos {
+                        info!(
+                            stanza = %stanza,
+                            repo,
+                            "triggering initial full backup for repo"
+                        );
+                        match pgbr::backup_repo(&stanza, BackupType::Full, Some(repo)).await {
                             Ok(result) => {
-                                info!(duration = ?result.duration, "initial backup completed");
+                                info!(
+                                    repo,
+                                    duration = ?result.duration,
+                                    "initial backup completed"
+                                );
                                 metrics
                                     .backup_runs_total
                                     .with_label_values(&["full", "success"])
                                     .inc();
-                                sd.store(true, Ordering::SeqCst);
                                 if let Some(ref url) = url {
                                     let _ = notify::send_success(url, &instance, &result, retries)
                                         .await;
@@ -368,12 +410,17 @@ async fn run() -> Result<()> {
                                     .backup_runs_total
                                     .with_label_values(&["full", "failure"])
                                     .inc();
-                                error!(error = %e, "initial backup failed — crashing container");
+                                error!(
+                                    repo,
+                                    error = %e,
+                                    "initial backup failed — crashing container"
+                                );
                                 if let Some(ref url) = url {
                                     let _ = notify::send_failure(
                                         url,
                                         &instance,
                                         &BackupType::Full,
+                                        Some(repo),
                                         &e,
                                         retries,
                                     )
@@ -382,6 +429,60 @@ async fn run() -> Result<()> {
                                 let _ = stx.send(true);
                                 std::process::exit(1);
                             }
+                        }
+                    }
+                    sd.store(true, Ordering::SeqCst);
+                }
+                state::ContainerState::DataPresent => {
+                    // Safe Boot on Existing Data:
+                    // When $PGDATA is healthy, marks /healthz ready as soon as PostgreSQL accepts queries!
+                    sd.store(true, Ordering::SeqCst);
+                    info!(
+                        stanza = %stanza,
+                        "PostgreSQL is online with existing data — /healthz ready, running async stanza check"
+                    );
+
+                    // Runs stanza health check asynchronously with a 60-second backoff window.
+                    let check_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                    let mut check_ok = false;
+                    let mut last_err = None;
+                    let mut backoff = Duration::from_secs(2);
+
+                    while tokio::time::Instant::now() < check_deadline {
+                        match pgbr::check(&stanza).await {
+                            Ok(()) => {
+                                check_ok = true;
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    error = %e,
+                                    stanza = %stanza,
+                                    "pgbackrest check failed, retrying in {:?}...",
+                                    backoff
+                                );
+                                last_err = Some(e);
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(Duration::from_secs(10));
+                            }
+                        }
+                    }
+
+                    if check_ok {
+                        info!(stanza = %stanza, "pgBackRest stanza is healthy");
+                    } else {
+                        let err = last_err.unwrap_or_else(|| {
+                            anyhow::anyhow!("pgbackrest check timed out after 60s")
+                        });
+                        error!(
+                            error = %err,
+                            stanza = %stanza,
+                            "stanza check failed on existing data after 60s window — fail-safe engaged: will NOT run destructive stanza-create or unsolicited full backup"
+                        );
+                        if let Some(ref url) = url {
+                            let _ =
+                                notify::send_check_failure(url, &instance, &stanza, &err, retries)
+                                    .await;
                         }
                     }
                 }
@@ -397,6 +498,8 @@ async fn run() -> Result<()> {
         cfg.notification_url.clone(),
         cfg.instance_name.clone(),
         cfg.notification_retries,
+        cfg.configured_repos(),
+        Some(metrics.clone()),
     )
     .await
     .context("failed to start cron scheduler")?;
@@ -410,10 +513,16 @@ async fn run() -> Result<()> {
         let user = cfg.pguser.clone();
         let database = cfg.pgdatabase.clone();
         let password = cfg.pgpassword.clone();
+        let notification_url = cfg.notification_url.clone();
+        let instance_name = cfg.instance_name.clone();
+        let notification_retries = cfg.notification_retries;
         let mut shutdown = shutdown_rx.clone();
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
+            let mut last_archiver_failed: i64 = 0;
+            let mut first_archiver_poll = true;
+
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
@@ -446,6 +555,34 @@ async fn run() -> Result<()> {
                         ).await {
                             metrics.wal_archived_total.with_label_values(&[&stanza]).set(archiver.archived_count);
                             metrics.wal_archive_failed_total.with_label_values(&[&stanza]).set(archiver.failed_count);
+
+                            if first_archiver_poll {
+                                last_archiver_failed = archiver.failed_count;
+                                first_archiver_poll = false;
+                            } else if archiver.failed_count > last_archiver_failed {
+                                let delta = archiver.failed_count - last_archiver_failed;
+                                last_archiver_failed = archiver.failed_count;
+                                warn!(
+                                    stanza = %stanza,
+                                    failed_total = archiver.failed_count,
+                                    delta,
+                                    "WAL archiving failure detected in pg_stat_archiver"
+                                );
+                                if let Some(ref url) = notification_url {
+                                    let _ = notify::send_wal_archive_failure(
+                                        url,
+                                        &instance_name,
+                                        &stanza,
+                                        archiver.failed_count,
+                                        archiver.last_failed_time.as_deref(),
+                                        notification_retries,
+                                    )
+                                    .await;
+                                }
+                            } else if archiver.failed_count < last_archiver_failed {
+                                // PostgreSQL stats were reset or database restarted — re-sync baseline
+                                last_archiver_failed = archiver.failed_count;
+                            }
                         }
 
                         // Query recovery status
@@ -492,14 +629,21 @@ async fn run() -> Result<()> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn setup_directories(cfg: &Config) -> Result<()> {
-    let dirs = [
+    let mut dirs: Vec<&std::path::Path> = vec![
         &cfg.pgdata,
         &cfg.pgback_data,
-        &std::path::PathBuf::from("/var/log/pgbackrest"),
-        &std::path::PathBuf::from("/etc/pgbackrest"),
-        &std::path::PathBuf::from("/tmp/pgbackrest"),
-        &std::path::PathBuf::from("/var/lib/postgresql/certs"),
+        std::path::Path::new("/var/log/pgbackrest"),
+        std::path::Path::new("/etc/pgbackrest"),
+        std::path::Path::new("/tmp/pgbackrest"),
+        std::path::Path::new("/var/lib/postgresql/certs"),
     ];
+
+    if cfg.is_repo2_enabled() && cfg.pgbackrest_repo2_type == Some(RepoType::Posix) {
+        if let Some(ref p) = cfg.pgbackrest_repo2_path {
+            dirs.push(std::path::Path::new(p));
+        }
+    }
+
     for dir in &dirs {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("cannot create directory {}", dir.display()))?;
@@ -507,17 +651,23 @@ fn setup_directories(cfg: &Config) -> Result<()> {
 
     if nix::unistd::Uid::current().is_root() {
         let ownership = "postgres:postgres";
+        let mut chown_args = vec![
+            "-R",
+            ownership,
+            cfg.pgdata.to_str().unwrap_or(""),
+            cfg.pgback_data.to_str().unwrap_or(""),
+            "/var/log/pgbackrest",
+            "/etc/pgbackrest",
+            "/tmp/pgbackrest",
+            "/var/lib/postgresql/certs",
+        ];
+        if cfg.is_repo2_enabled() && cfg.pgbackrest_repo2_type == Some(RepoType::Posix) {
+            if let Some(ref p) = cfg.pgbackrest_repo2_path {
+                chown_args.push(p);
+            }
+        }
         let _ = std::process::Command::new("chown")
-            .args([
-                "-R",
-                ownership,
-                cfg.pgdata.to_str().unwrap_or(""),
-                cfg.pgback_data.to_str().unwrap_or(""),
-                "/var/log/pgbackrest",
-                "/etc/pgbackrest",
-                "/tmp/pgbackrest",
-                "/var/lib/postgresql/certs",
-            ])
+            .args(&chown_args)
             .status();
     }
     Ok(())
@@ -530,11 +680,12 @@ fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
         return Ok(());
     }
 
-    let cipher_line = if cfg.pgbackrest_repo1_cipher_pass.is_some() {
-        format!("repo1-cipher-type={}\n", cfg.pgbackrest_repo1_cipher_type)
-    } else {
-        String::new()
-    };
+    let cipher_line =
+        if cfg.pgbackrest_repo1_cipher_type != autopgbackrest::config::CipherType::None {
+            format!("repo1-cipher-type={}\n", cfg.pgbackrest_repo1_cipher_type)
+        } else {
+            String::new()
+        };
 
     let diff_retention_line = if let Some(diff) = cfg.pgbackrest_repo1_retention_diff {
         format!("repo1-retention-diff={}\n", diff)
@@ -570,6 +721,71 @@ fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
         }
     }
 
+    let mut repo2_lines = String::new();
+    if cfg.is_repo2_enabled() {
+        let repo2_type = cfg.pgbackrest_repo2_type.unwrap_or(RepoType::Posix);
+        let repo2_retention_full = cfg
+            .pgbackrest_repo2_retention_full
+            .unwrap_or(cfg.pgbackrest_repo1_retention_full);
+        let repo2_retention_archive = cfg
+            .pgbackrest_repo2_retention_archive
+            .unwrap_or(cfg.pgbackrest_repo1_retention_archive);
+
+        repo2_lines.push_str("\nrepo2-bundle=y\nrepo2-block=y\n");
+        repo2_lines.push_str(&format!("repo2-type={}\n", repo2_type));
+
+        if let Some(ref path) = cfg.pgbackrest_repo2_path {
+            repo2_lines.push_str(&format!("repo2-path={}\n", path));
+        } else if repo2_type == RepoType::Posix {
+            repo2_lines.push_str("repo2-path=/var/lib/pgbackrest2\n");
+        } else {
+            repo2_lines.push_str("repo2-path=/\n");
+        }
+
+        repo2_lines.push_str(&format!("repo2-retention-full={}\n", repo2_retention_full));
+        repo2_lines.push_str(&format!(
+            "repo2-retention-archive={}\n",
+            repo2_retention_archive
+        ));
+
+        if let Some(diff) = cfg.pgbackrest_repo2_retention_diff {
+            repo2_lines.push_str(&format!("repo2-retention-diff={}\n", diff));
+        }
+
+        if let Some(ref cipher) = cfg.pgbackrest_repo2_cipher_type {
+            if *cipher != autopgbackrest::config::CipherType::None {
+                repo2_lines.push_str(&format!("repo2-cipher-type={}\n", cipher));
+            }
+        }
+
+        if repo2_type == RepoType::S3 {
+            if let Some(ref bucket) = cfg.pgbackrest_repo2_s3_bucket {
+                repo2_lines.push_str(&format!("repo2-s3-bucket={}\n", bucket));
+            }
+            if let Some(ref endpoint) = cfg.pgbackrest_repo2_s3_endpoint {
+                repo2_lines.push_str(&format!("repo2-s3-endpoint={}\n", endpoint));
+            }
+            if let Some(ref region) = cfg.pgbackrest_repo2_s3_region {
+                repo2_lines.push_str(&format!("repo2-s3-region={}\n", region));
+            }
+            if let Some(ref key) = cfg.pgbackrest_repo2_s3_key {
+                repo2_lines.push_str(&format!("repo2-s3-key={}\n", key));
+            }
+            if let Some(ref secret) = cfg.pgbackrest_repo2_s3_key_secret {
+                repo2_lines.push_str(&format!("repo2-s3-key-secret={}\n", secret));
+            }
+            if let Some(ref token) = cfg.pgbackrest_repo2_s3_token {
+                repo2_lines.push_str(&format!("repo2-s3-token={}\n", token));
+            }
+            if let Some(ref uri_style) = cfg.pgbackrest_repo2_s3_uri_style {
+                repo2_lines.push_str(&format!("repo2-s3-uri-style={}\n", uri_style));
+            }
+            if let Some(ref verify_tls) = cfg.pgbackrest_repo2_s3_verify_tls {
+                repo2_lines.push_str(&format!("repo2-s3-verify-tls={}\n", verify_tls));
+            }
+        }
+    }
+
     let content = format!(
         "[{}]\n\
          pg1-path={}\n\
@@ -593,7 +809,7 @@ fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
          repo1-path={}\n\
          repo1-retention-full={}\n\
          repo1-retention-archive={}\n\
-         {}{}{}",
+         {}{}{}{}",
         cfg.pgbackrest_stanza,
         cfg.pgdata.display(),
         cfg.pgport,
@@ -606,6 +822,7 @@ fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
         cipher_line,
         diff_retention_line,
         s3_lines,
+        repo2_lines,
     );
 
     std::fs::write(conf_path, &content)
@@ -705,6 +922,7 @@ local   all             all                                     trust
 host    all             all             127.0.0.1/32            trust
 host    all             all             ::1/128                 trust
 hostssl all             all             all                     scram-sha-256
+host    all             all             all                     scram-sha-256
 CONF
 "#,
         stanza = stanza
@@ -758,44 +976,106 @@ fn ensure_postgresql_config(cfg: &Config) -> Result<()> {
         let content =
             std::fs::read_to_string(&conf_path).context("failed to read postgresql.conf")?;
         let stanza_str = format!("--stanza={}", cfg.pgbackrest_stanza);
+        let mut to_append = String::new();
+
         if !content.contains("archive_command") || !content.contains(&stanza_str) {
             info!("configuring existing postgresql.conf for pgBackRest archiving");
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&conf_path)
-                .context("failed to open postgresql.conf for appending")?;
-            writeln!(
-                f,
-                "\n# Added by autopgbackrest\n\
+            to_append.push_str(&format!(
+                "\n# Added by autopgbackrest (archiving)\n\
                  archive_mode = on\n\
                  archive_command = 'pgbackrest --stanza={stanza} archive-push %p'\n\
                  archive_timeout = 300\n\
                  wal_level = replica\n\
-                 max_wal_senders = 10\n\
+                 max_wal_senders = 10\n",
+                stanza = cfg.pgbackrest_stanza
+            ));
+        }
+
+        if !content.contains("ssl_cert_file") {
+            info!("configuring existing postgresql.conf for SSL");
+            to_append.push_str(
+                "\n# Added by autopgbackrest (SSL)\n\
                  ssl = on\n\
                  ssl_cert_file = '/var/lib/postgresql/certs/server.crt'\n\
-                 ssl_key_file = '/var/lib/postgresql/certs/server.key'",
-                stanza = cfg.pgbackrest_stanza
-            )?;
+                 ssl_key_file = '/var/lib/postgresql/certs/server.key'\n",
+            );
+        }
+
+        if !to_append.is_empty() {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&conf_path)
+                .context("failed to open postgresql.conf for appending")?;
+            f.write_all(to_append.as_bytes())?;
         }
     }
 
     let hba_path = cfg.pgdata.join("pg_hba.conf");
     if hba_path.exists() {
         let content = std::fs::read_to_string(&hba_path).context("failed to read pg_hba.conf")?;
-        if !content.contains("autopgbackrest") && !content.contains("127.0.0.1/32") {
-            info!("configuring existing pg_hba.conf for local connections");
+
+        let has_loopback = content.lines().any(|l| {
+            let parts: Vec<&str> = l.split_whitespace().collect();
+            parts.len() >= 5
+                && parts[0] == "host"
+                && parts[1] == "all"
+                && parts[2] == "all"
+                && parts[3] == "127.0.0.1/32"
+                && parts[4] == "trust"
+        });
+
+        let has_hostssl_scram = content.lines().any(|l| {
+            let parts: Vec<&str> = l.split_whitespace().collect();
+            parts.len() >= 5
+                && parts[0] == "hostssl"
+                && parts[1] == "all"
+                && parts[2] == "all"
+                && parts[3] == "all"
+                && parts[4] == "scram-sha-256"
+        });
+
+        let has_host_scram = content.lines().any(|l| {
+            let parts: Vec<&str> = l.split_whitespace().collect();
+            parts.len() >= 5
+                && parts[0] == "host"
+                && parts[1] == "all"
+                && parts[2] == "all"
+                && parts[3] == "all"
+                && parts[4] == "scram-sha-256"
+        });
+
+        let mut to_append = String::new();
+
+        if !has_loopback {
+            to_append.push_str(
+                "\n# Added by autopgbackrest (loopback trust)\n\
+                 local   all             all                                     trust\n\
+                 host    all             all             127.0.0.1/32            trust\n\
+                 host    all             all             ::1/128                 trust\n",
+            );
+        }
+
+        if !has_hostssl_scram {
+            to_append.push_str(
+                "\n# Added by autopgbackrest (hybrid TLS auth)\n\
+                 hostssl all             all             all                     scram-sha-256\n",
+            );
+        }
+
+        if !has_host_scram {
+            to_append.push_str(
+                "\n# Added by autopgbackrest (hybrid non-SSL auth)\n\
+                 host    all             all             all                     scram-sha-256\n",
+            );
+        }
+
+        if !to_append.is_empty() {
+            info!("updating existing pg_hba.conf with required authentication rules");
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&hba_path)
                 .context("failed to open pg_hba.conf for appending")?;
-            writeln!(
-                f,
-                "\n# Added by autopgbackrest\n\
-                 local   all             all                                     trust\n\
-                 host    all             all             127.0.0.1/32            trust\n\
-                 host    all             all             ::1/128                 trust"
-            )?;
+            f.write_all(to_append.as_bytes())?;
         }
     }
     Ok(())

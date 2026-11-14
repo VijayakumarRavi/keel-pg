@@ -72,89 +72,368 @@ impl std::fmt::Display for ContainerState {
     }
 }
 
+/// Result of container cluster state detection, including repository routing and sentinel status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectionOutcome {
+    /// Evaluated container state.
+    pub state: ContainerState,
+    /// Repository index selected for restore (e.g. `Some(1)` or `Some(2)`), if applicable.
+    pub target_repo: Option<u8>,
+    /// Whether an interrupted restore was detected via sentinel or missing `pg_control`.
+    pub restore_interrupted: bool,
+}
+
 /// Determine the current [`ContainerState`] by inspecting the filesystem and
 /// the pgBackRest repository.
 ///
+/// Convenience wrapper around [`detect_cluster`].
+///
 /// # Errors
-/// Only returns `Err` for unexpected I/O errors reading `pgdata`.  The
-/// "dangerous" states (`WrongStanza`, `RepoFailed`) are returned as `Ok`
-/// variants so the caller can emit a structured log and exit with an
-/// appropriate code.
+/// Returns an error on unexpected I/O errors reading `pgdata`.
 pub async fn detect(pgdata: &Path, repo_path: &Path, stanza: &str) -> Result<ContainerState> {
-    // 1. Is $PGDATA non-empty?
-    if is_non_empty(pgdata)? {
-        info!(path = %pgdata.display(), "PGDATA is non-empty — passing through");
-        return Ok(ContainerState::DataPresent);
+    let outcome = detect_cluster(pgdata, repo_path, stanza, None, false).await?;
+    Ok(outcome.state)
+}
+
+/// Determine the [`DetectionOutcome`] by inspecting the filesystem, sentinel,
+/// and available pgBackRest repositories (Repo 1 and optional Repo 2).
+///
+/// # Errors
+/// Returns an error on unexpected I/O errors reading `pgdata`.
+pub async fn detect_cluster(
+    pgdata: &Path,
+    repo1_path: &Path,
+    stanza: &str,
+    restore_repo_override: Option<u8>,
+    repo2_enabled: bool,
+) -> Result<DetectionOutcome> {
+    let sentinel = pgdata.join(".autopgbackrest_restore_in_progress");
+    let sentinel_exists = sentinel.exists();
+    let non_empty = is_non_empty(pgdata)?;
+
+    let mut restore_interrupted = false;
+
+    if sentinel_exists {
+        warn!(
+            path = %sentinel.display(),
+            "interrupted restore detected via sentinel — will repair using pgbackrest restore --delta"
+        );
+        restore_interrupted = true;
+    } else if non_empty {
+        if verify_pg_control(pgdata) {
+            info!(path = %pgdata.display(), "PGDATA is healthy and non-empty — passing through");
+            return Ok(DetectionOutcome {
+                state: ContainerState::DataPresent,
+                target_repo: None,
+                restore_interrupted: false,
+            });
+        } else {
+            warn!(
+                path = %pgdata.display(),
+                "PGDATA is non-empty but global/pg_control is missing or corrupt — rejecting DataPresent pass-through, will attempt delta restore"
+            );
+            restore_interrupted = true;
+        }
     }
 
-    info!(path = %pgdata.display(), stanza, "PGDATA is empty — querying pgBackRest repository");
+    info!(
+        path = %pgdata.display(),
+        stanza,
+        interrupted = restore_interrupted,
+        "querying pgBackRest repositories for backups"
+    );
 
-    // 2. Query the entire repository (all stanzas).
-    let all_stanzas: Vec<StanzaInfo> = match client::info(None).await {
-        Ok(s) => s,
-        Err(e) => {
-            let reason = format!("{:#}", e);
-            warn!(%reason, "pgbackrest info failed — repository inaccessible or misconfigured");
-            return Ok(ContainerState::EmptyRepoFailed { reason });
+    let repos_to_check: Vec<u8> = match restore_repo_override {
+        Some(r) => vec![r],
+        None => {
+            if repo2_enabled {
+                vec![1, 2]
+            } else {
+                vec![1]
+            }
         }
     };
 
-    // 3. Find our stanza.
-    let our_stanza = all_stanzas.iter().find(|s| s.name == stanza);
+    let mut repo1_err: Option<String> = None;
+    let mut all_foreign: Vec<String> = Vec::new();
+    let mut any_repo_queried = false;
 
-    // 4. Find foreign stanzas that have backups (excluding empty/broken ones).
-    let mut foreign_with_backups: Vec<String> = all_stanzas
-        .iter()
-        .filter(|s| s.name != stanza && s.has_backups())
-        .map(|s| s.name.clone())
-        .collect();
+    for &repo in &repos_to_check {
+        info!(repo, "querying repository for stanzas");
+        let query_res = query_repo_stanzas(repo, repo1_path, stanza).await;
+        match query_res {
+            Ok(stanzas) => {
+                any_repo_queried = true;
+                let our_stanza = stanzas.iter().find(|s| s.name == stanza);
+                let foreign_with_backups: Vec<String> = stanzas
+                    .iter()
+                    .filter(|s| s.name != stanza && s.has_backups())
+                    .map(|s| s.name.clone())
+                    .collect();
 
-    // In a posix repository, check disk for any foreign stanza directories containing backup.info
-    // that may not have been listed in pgbackrest.conf.
-    let backup_dir = repo_path.join("backup");
-    if let Ok(entries) = std::fs::read_dir(&backup_dir) {
-        for entry in entries.flatten() {
-            if let Ok(file_type) = entry.file_type() {
-                if file_type.is_dir() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if name != stanza
-                        && entry.path().join("backup.info").exists()
-                        && !foreign_with_backups.contains(&name)
-                    {
-                        foreign_with_backups.push(name);
+                for f in foreign_with_backups {
+                    if !all_foreign.contains(&f) {
+                        all_foreign.push(f);
+                    }
+                }
+
+                if let Some(s) = our_stanza {
+                    if s.has_backups() {
+                        let backup_count = s.backup.len();
+                        info!(
+                            stanza,
+                            repo,
+                            backup_count,
+                            "found backups for stanza in repository — selected for restore"
+                        );
+                        return Ok(DetectionOutcome {
+                            state: ContainerState::EmptyStanzaFound { backup_count },
+                            target_repo: Some(repo),
+                            restore_interrupted,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(repo, error = %e, "failed to query repository");
+                if repo == 1 {
+                    repo1_err = Some(e);
+                }
+            }
+        }
+    }
+
+    // If foreign stanzas with backups exist and none for our stanza:
+    if !all_foreign.is_empty() {
+        error!(
+            ?all_foreign,
+            "repository contains backups for foreign stanzas but none for '{}' — refusing to init a fresh cluster to prevent data loss",
+            stanza
+        );
+        return Ok(DetectionOutcome {
+            state: ContainerState::EmptyWrongStanza {
+                foreign_stanzas: all_foreign,
+            },
+            target_repo: None,
+            restore_interrupted,
+        });
+    }
+
+    // If restore was interrupted or PGDATA was incomplete, but no backups exist:
+    if restore_interrupted {
+        error!(
+            stanza,
+            "PGDATA is incomplete/interrupted, but no backups exist in repositories to repair from"
+        );
+        return Ok(DetectionOutcome {
+            state: ContainerState::EmptyRepoFailed {
+                reason: "PGDATA is incomplete/interrupted, but no backups exist in repositories to repair from".into(),
+            },
+            target_repo: None,
+            restore_interrupted: true,
+        });
+    }
+
+    // If any checked repository failed and we found no backups to restore from:
+    // SAFETY FAIL-SAFE: If Repo 1 (or any configured repo) failed with an error,
+    // we cannot be certain the repository is truly empty. Refuse to init a fresh cluster!
+    if let Some(err) = repo1_err {
+        error!(
+            error = %err,
+            "primary repository query failed and no valid backups found in any repository — aborting to prevent data loss"
+        );
+        return Ok(DetectionOutcome {
+            state: ContainerState::EmptyRepoFailed { reason: err },
+            target_repo: None,
+            restore_interrupted,
+        });
+    }
+
+    // If no repository was successfully queried:
+    if !any_repo_queried {
+        let reason = "all configured repositories inaccessible".into();
+        return Ok(DetectionOutcome {
+            state: ContainerState::EmptyRepoFailed { reason },
+            target_repo: None,
+            restore_interrupted: false,
+        });
+    }
+
+    // Repository is accessible and empty:
+    info!(
+        stanza,
+        "repositories checked and contain no backups — initializing fresh cluster"
+    );
+    Ok(DetectionOutcome {
+        state: ContainerState::EmptyRepoEmpty,
+        target_repo: None,
+        restore_interrupted: false,
+    })
+}
+
+/// Helper to query stanzas for a specific repository, with disk inspection fallback for posix repo 1.
+async fn query_repo_stanzas(
+    repo: u8,
+    repo1_path: &Path,
+    stanza: &str,
+) -> Result<Vec<StanzaInfo>, String> {
+    if repo == 1 && repo1_path.exists() && !repo1_path.is_dir() {
+        return Err(format!(
+            "repository 1 path '{}' is a file, not a directory",
+            repo1_path.display()
+        ));
+    }
+
+    let repo_path_override = if repo == 1 { Some(repo1_path) } else { None };
+    let mut stanzas = match client::info_repo_with_path(None, Some(repo), repo_path_override).await
+    {
+        Ok(s) => s,
+        Err(e) => return Err(format!("{:#}", e)),
+    };
+
+    // Verify stanza and repository status integrity — reject error status codes (e.g. code 99 corrupt/PathOpenError)
+    for s in &stanzas {
+        if !s.status.is_clean_empty() {
+            return Err(format!(
+                "repository {} stanza '{}' status error: {} (code {})",
+                repo, s.name, s.status.message, s.status.code
+            ));
+        }
+        for r in &s.repo {
+            if let Some(ref st) = r.status {
+                if !st.is_clean_empty() {
+                    return Err(format!(
+                        "repository {} status error: {} (code {})",
+                        r.key, st.message, st.code
+                    ));
+                }
+            }
+        }
+    }
+
+    if repo == 1 {
+        let backup_dir = repo1_path.join("backup");
+        if let Ok(entries) = std::fs::read_dir(&backup_dir) {
+            for entry in entries.flatten() {
+                if let Ok(file_type) = entry.file_type() {
+                    if file_type.is_dir() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name != stanza
+                            && entry.path().join("backup.info").exists()
+                            && !stanzas.iter().any(|s| s.name == name)
+                        {
+                            stanzas.push(StanzaInfo {
+                                name,
+                                status: crate::pgbackrest::schema::StanzaStatus {
+                                    code: 0,
+                                    message: "ok".into(),
+                                },
+                                backup: vec![crate::pgbackrest::schema::BackupInfo {
+                                    label: "synthetic-disk-backup".into(),
+                                    backup_type: crate::pgbackrest::schema::BackupType::Full,
+                                    timestamp: crate::pgbackrest::schema::BackupTimestamp {
+                                        start: 0,
+                                        stop: 0,
+                                    },
+                                    info: crate::pgbackrest::schema::BackupInfoSize {
+                                        repository: crate::pgbackrest::schema::RepoSize {
+                                            size: None,
+                                            size_delta: None,
+                                        },
+                                        size: None,
+                                        size_delta: None,
+                                    },
+                                    prior: None,
+                                    reference: None,
+                                }],
+                                db: vec![],
+                                repo: vec![],
+                            });
+                        }
                     }
                 }
             }
         }
     }
 
-    match our_stanza {
-        Some(s) if s.has_backups() => {
-            let backup_count = s.backup.len();
-            info!(
-                stanza,
-                backup_count, "found backups for our stanza — will restore"
-            );
-            Ok(ContainerState::EmptyStanzaFound { backup_count })
-        }
-        _ => {
-            // Our stanza has no backups (or doesn't exist yet).
-            if !foreign_with_backups.is_empty() {
-                // Other stanzas have backups — refuse to continue.
-                error!(
-                    ?foreign_with_backups,
-                    "repository contains backups for foreign stanzas but none for '{}' — refusing to init a fresh cluster to prevent data loss",
-                    stanza
+    Ok(stanzas)
+}
+
+/// Validate the presence and integrity of `global/pg_control` in `$PGDATA`.
+///
+/// Returns `true` if `global/pg_control` exists, has valid minimum size,
+/// and passes `pg_controldata` verification if the tool is present.
+#[must_use]
+pub fn verify_pg_control(pgdata: &Path) -> bool {
+    let pg_control = pgdata.join("global").join("pg_control");
+    if !pg_control.is_file() {
+        warn!(path = %pg_control.display(), "global/pg_control is missing");
+        return false;
+    }
+
+    match std::fs::metadata(&pg_control) {
+        Ok(meta) => {
+            if meta.len() < 512 {
+                warn!(
+                    size = meta.len(),
+                    "global/pg_control is too small / truncated"
                 );
-                return Ok(ContainerState::EmptyWrongStanza {
-                    foreign_stanzas: foreign_with_backups,
-                });
+                return false;
             }
-            info!(
-                stanza,
-                "repository is empty — will initialize a fresh cluster"
-            );
-            Ok(ContainerState::EmptyRepoEmpty)
+        }
+        Err(e) => {
+            warn!(error = %e, "failed to read metadata of global/pg_control");
+            return false;
+        }
+    }
+
+    // If pg_controldata is available on the system, run it to verify internal control data checksum/structure.
+    // Note: pg_controldata can exit with status 0 even when it reports CRC mismatch or corruption warnings!
+    // We must inspect stderr and stdout to ensure the control data is truly valid.
+    match std::process::Command::new("pg_controldata")
+        .arg(pgdata)
+        .output()
+    {
+        Ok(out) => {
+            if !out.status.success() {
+                warn!(
+                    exit_code = ?out.status.code(),
+                    "pg_controldata execution failed for global/pg_control"
+                );
+                return false;
+            }
+
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+
+            if stderr.contains("warning:")
+                || stderr.contains("error:")
+                || stderr.contains("corrupt")
+                || stderr.contains("checksum does not match")
+                || stdout.contains("corrupt")
+                || stdout.contains("checksum does not match")
+            {
+                warn!(
+                    %stderr,
+                    "pg_controldata detected corruption in global/pg_control"
+                );
+                return false;
+            }
+
+            if !stdout.contains("Database cluster state:") {
+                warn!("pg_controldata output missing cluster state");
+                return false;
+            }
+
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // pg_controldata is not in PATH; basic file checks passed
+            true
+        }
+        Err(e) => {
+            warn!(error = %e, "error executing pg_controldata");
+            false
         }
     }
 }
@@ -333,5 +612,67 @@ mod tests {
         }
         .to_string()
         .contains("oops"));
+    }
+
+    #[test]
+    fn test_verify_pg_control() {
+        let tmp = TempDir::new().unwrap();
+        // Missing global/pg_control
+        assert!(!verify_pg_control(tmp.path()));
+
+        // Truncated global/pg_control
+        let global_dir = tmp.path().join("global");
+        std::fs::create_dir(&global_dir).unwrap();
+        let pg_control = global_dir.join("pg_control");
+        std::fs::write(&pg_control, b"short").unwrap();
+        assert!(!verify_pg_control(tmp.path()));
+
+        // Corrupt global/pg_control (8192 bytes of zeroes with invalid CRC)
+        let fake_control = vec![0u8; 8192];
+        std::fs::write(&pg_control, &fake_control).unwrap();
+        let has_controldata = std::process::Command::new("pg_controldata")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if has_controldata {
+            assert!(
+                !verify_pg_control(tmp.path()),
+                "corrupt zeroes must be rejected by pg_controldata"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sentinel_rejects_data_present() {
+        let pgdata_tmp = TempDir::new().unwrap();
+        let repo_tmp = TempDir::new().unwrap();
+
+        // Write a valid file to pgdata so it is non-empty
+        std::fs::write(pgdata_tmp.path().join("PG_VERSION"), "16").unwrap();
+        // Write the sentinel
+        std::fs::write(
+            pgdata_tmp
+                .path()
+                .join(".autopgbackrest_restore_in_progress"),
+            "in progress",
+        )
+        .unwrap();
+
+        // When detect_cluster runs, sentinel causes restore_interrupted = true
+        // And if repo is inaccessible / empty, it will NOT pass through to DataPresent!
+        let outcome = detect_cluster(
+            pgdata_tmp.path(),
+            repo_tmp.path(),
+            "production",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_ne!(outcome.state, ContainerState::DataPresent);
+        assert!(outcome.restore_interrupted);
     }
 }

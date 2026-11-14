@@ -45,10 +45,21 @@ pub async fn send_success(
     result: &BackupResult,
     retries: u32,
 ) -> Result<()> {
-    let title = format!("✅ [{}] PostgreSQL Backup Successful", instance_name);
+    let repo_label = match result.repo {
+        Some(r) => format!(" (repo{})", r),
+        None => String::new(),
+    };
+    let title = format!(
+        "✅ [{}] PostgreSQL Backup Successful{}",
+        instance_name, repo_label
+    );
     let mut body = format!(
-        "Stanza: {}\nBackup Type: {}\nDuration: {}s\nStatus: Complete",
+        "Stanza: {}\nRepository: {}\nBackup Type: {}\nDuration: {}s\nStatus: Complete",
         result.stanza,
+        result
+            .repo
+            .map(|r| format!("repo{}", r))
+            .unwrap_or_else(|| "default".into()),
         result.backup_type,
         result.duration.as_secs()
     );
@@ -71,16 +82,172 @@ pub async fn send_failure(
     urls: &str,
     instance_name: &str,
     backup_type: &BackupType,
+    repo: Option<u8>,
     err: &anyhow::Error,
     retries: u32,
 ) -> Result<()> {
-    let title = format!("🚨 [{}] PostgreSQL Backup FAILED!", instance_name);
+    let repo_label = match repo {
+        Some(r) => format!(" (repo{})", r),
+        None => String::new(),
+    };
+    let title = format!(
+        "🚨 [{}] PostgreSQL Backup FAILED!{}",
+        instance_name, repo_label
+    );
     let body = format!(
-        "Backup Type: {}\nError: {:#}\nAction: Inspect container logs immediately",
-        backup_type, err
+        "Repository: {}\nBackup Type: {}\nError: {:#}\nAction: Inspect container logs immediately",
+        repo.map(|r| format!("repo{}", r))
+            .unwrap_or_else(|| "default".into()),
+        backup_type,
+        err
     );
 
     notify(urls, &title, &body, NotifyType::Failure, retries).await
+}
+
+/// Send a restore-start notification.
+///
+/// # Errors
+/// Returns an error if all notification delivery attempts fail.
+pub async fn send_restore_start(
+    urls: &str,
+    instance_name: &str,
+    stanza: &str,
+    repo: Option<u8>,
+    target: Option<&crate::pgbackrest::client::RestoreTarget>,
+    retries: u32,
+) -> Result<()> {
+    let repo_str = repo
+        .map(|r| format!("repo{}", r))
+        .unwrap_or_else(|| "default".into());
+    let target_str = format_restore_target(target);
+    let title = format!(
+        "🔄 [{}] PostgreSQL Restore Started ({})",
+        instance_name, repo_str
+    );
+    let body = format!(
+        "Stanza: {}\nRepository: {}\nTarget: {}\nStatus: In Progress",
+        stanza, repo_str, target_str
+    );
+
+    notify(urls, &title, &body, NotifyType::Info, retries).await
+}
+
+/// Send a restore-success notification.
+///
+/// # Errors
+/// Returns an error if all notification delivery attempts fail.
+pub async fn send_restore_success(
+    urls: &str,
+    instance_name: &str,
+    stanza: &str,
+    repo: Option<u8>,
+    target: Option<&crate::pgbackrest::client::RestoreTarget>,
+    duration: std::time::Duration,
+    retries: u32,
+) -> Result<()> {
+    let repo_str = repo
+        .map(|r| format!("repo{}", r))
+        .unwrap_or_else(|| "default".into());
+    let target_str = format_restore_target(target);
+    let title = format!(
+        "✅ [{}] PostgreSQL Restore Successful ({})",
+        instance_name, repo_str
+    );
+    let body = format!(
+        "Stanza: {}\nRepository: {}\nDuration: {}s\nTarget: {}\nStatus: Complete",
+        stanza,
+        repo_str,
+        duration.as_secs(),
+        target_str
+    );
+
+    notify(urls, &title, &body, NotifyType::Success, retries).await
+}
+
+/// Send a restore-failure notification.
+///
+/// # Errors
+/// Returns an error if all notification delivery attempts fail.
+pub async fn send_restore_failure(
+    urls: &str,
+    instance_name: &str,
+    stanza: &str,
+    repo: Option<u8>,
+    target: Option<&crate::pgbackrest::client::RestoreTarget>,
+    err: &anyhow::Error,
+    retries: u32,
+) -> Result<()> {
+    let repo_str = repo
+        .map(|r| format!("repo{}", r))
+        .unwrap_or_else(|| "default".into());
+    let target_str = format_restore_target(target);
+    let title = format!(
+        "🚨 [{}] PostgreSQL Restore FAILED! ({})",
+        instance_name, repo_str
+    );
+    let body = format!(
+        "Stanza: {}\nRepository: {}\nTarget: {}\nError: {:#}\nAction: Container will crash to prevent starting on partial data",
+        stanza, repo_str, target_str, err
+    );
+
+    notify(urls, &title, &body, NotifyType::Failure, retries).await
+}
+
+/// Send a WAL archiving failure notification.
+///
+/// # Errors
+/// Returns an error if all notification delivery attempts fail.
+pub async fn send_wal_archive_failure(
+    urls: &str,
+    instance_name: &str,
+    stanza: &str,
+    failed_count: i64,
+    last_failed_time: Option<&str>,
+    retries: u32,
+) -> Result<()> {
+    let title = format!("🚨 [{}] PostgreSQL WAL Archiving FAILED!", instance_name);
+    let body = format!(
+        "Stanza: {}\nFailed Archive Count: {}\nLast Failure Time: {}\nAction: Inspect PostgreSQL archive_command logs immediately to avoid disk exhaustion",
+        stanza,
+        failed_count,
+        last_failed_time.unwrap_or("unknown")
+    );
+
+    notify(urls, &title, &body, NotifyType::Failure, retries).await
+}
+
+/// Send a stanza health check failure notification on existing data.
+///
+/// # Errors
+/// Returns an error if all notification delivery attempts fail.
+pub async fn send_check_failure(
+    urls: &str,
+    instance_name: &str,
+    stanza: &str,
+    err: &anyhow::Error,
+    retries: u32,
+) -> Result<()> {
+    let title = format!(
+        "⚠️ [{}] pgBackRest Stanza Check FAILED on Existing Data",
+        instance_name
+    );
+    let body = format!(
+        "Stanza: {}\nError: {:#}\nStatus: Production database remains online\nAction: Verify archive_command and pgBackRest repository configuration",
+        stanza, err
+    );
+
+    notify(urls, &title, &body, NotifyType::Warning, retries).await
+}
+
+fn format_restore_target(target: Option<&crate::pgbackrest::client::RestoreTarget>) -> String {
+    match target {
+        Some(crate::pgbackrest::client::RestoreTarget::Time(ts)) => format!("time: {}", ts),
+        Some(crate::pgbackrest::client::RestoreTarget::Lsn(lsn)) => format!("lsn: {}", lsn),
+        Some(crate::pgbackrest::client::RestoreTarget::Name(n)) => format!("backup: {}", n),
+        Some(crate::pgbackrest::client::RestoreTarget::Immediate) => "immediate".to_string(),
+        None => "latest".to_string(),
+    }
 }
 
 /// Send a verification-success notification.
@@ -91,12 +258,22 @@ pub async fn send_verify_success(
     urls: &str,
     instance_name: &str,
     stanza: &str,
+    repo: Option<u8>,
     retries: u32,
 ) -> Result<()> {
-    let title = format!("✅ [{}] pgBackRest Verify Successful", instance_name);
+    let repo_label = match repo {
+        Some(r) => format!(" (repo{})", r),
+        None => String::new(),
+    };
+    let title = format!(
+        "✅ [{}] pgBackRest Verify Successful{}",
+        instance_name, repo_label
+    );
     let body = format!(
-        "Stanza: {}\nStatus: Repository integrity and backup checksums verified successfully",
-        stanza
+        "Stanza: {}\nRepository: {}\nStatus: Repository integrity and backup checksums verified successfully",
+        stanza,
+        repo.map(|r| format!("repo{}", r))
+            .unwrap_or_else(|| "default".into())
     );
 
     notify(urls, &title, &body, NotifyType::Success, retries).await
@@ -110,13 +287,24 @@ pub async fn send_verify_failure(
     urls: &str,
     instance_name: &str,
     stanza: &str,
+    repo: Option<u8>,
     err: &anyhow::Error,
     retries: u32,
 ) -> Result<()> {
-    let title = format!("🚨 [{}] pgBackRest Verify FAILED!", instance_name);
+    let repo_label = match repo {
+        Some(r) => format!(" (repo{})", r),
+        None => String::new(),
+    };
+    let title = format!(
+        "🚨 [{}] pgBackRest Verify FAILED!{}",
+        instance_name, repo_label
+    );
     let body = format!(
-        "Stanza: {}\nError: {:#}\nAction: Check pgBackRest repository immediately for corruption",
-        stanza, err
+        "Stanza: {}\nRepository: {}\nError: {:#}\nAction: Check pgBackRest repository immediately for corruption",
+        stanza,
+        repo.map(|r| format!("repo{}", r))
+            .unwrap_or_else(|| "default".into()),
+        err
     );
 
     notify(urls, &title, &body, NotifyType::Failure, retries).await

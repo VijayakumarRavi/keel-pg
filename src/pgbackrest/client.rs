@@ -15,6 +15,7 @@ use super::schema::{BackupType, StanzaInfo};
 #[derive(Debug, Clone)]
 pub struct BackupResult {
     pub stanza: String,
+    pub repo: Option<u8>,
     pub backup_type: BackupType,
     pub duration: Duration,
     pub database_size: Option<i64>,
@@ -49,14 +50,42 @@ pub enum RestoreTarget {
 /// Returns an error if the pgBackRest subprocess exits non-zero or emits invalid JSON.
 #[instrument(fields(stanza))]
 pub async fn info(stanza: Option<&str>) -> Result<Vec<StanzaInfo>> {
-    let mut args = vec!["info", "--output=json"];
-    let stanza_flag: String;
+    info_repo(stanza, None).await
+}
+
+/// Query `pgbackrest info --output=json` for a specific repository.
+///
+/// # Errors
+/// Returns an error if the pgBackRest subprocess exits non-zero or emits invalid JSON.
+#[instrument(fields(stanza, ?repo))]
+pub async fn info_repo(stanza: Option<&str>, repo: Option<u8>) -> Result<Vec<StanzaInfo>> {
+    info_repo_with_path(stanza, repo, None).await
+}
+
+/// Query `pgbackrest info --output=json` for a specific repository with optional path override.
+///
+/// # Errors
+/// Returns an error if the pgBackRest subprocess exits non-zero or emits invalid JSON.
+#[instrument(fields(stanza, ?repo, ?repo_path))]
+pub async fn info_repo_with_path(
+    stanza: Option<&str>,
+    repo: Option<u8>,
+    repo_path: Option<&std::path::Path>,
+) -> Result<Vec<StanzaInfo>> {
+    let mut args: Vec<String> = vec!["info".into(), "--output=json".into()];
     if let Some(s) = stanza {
-        stanza_flag = format!("--stanza={}", s);
-        args.push(&stanza_flag);
+        args.push(format!("--stanza={}", s));
+    }
+    if let Some(r) = repo {
+        args.push(format!("--repo={}", r));
+    }
+    if let Some(p) = repo_path {
+        let repo_idx = repo.unwrap_or(1);
+        args.push(format!("--repo{}-path={}", repo_idx, p.display()));
     }
 
-    let out = run_pgbackrest(&args).await?;
+    let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run_pgbackrest(&str_args).await?;
     if !out.success {
         bail!(
             "pgbackrest info failed (exit code non-zero): stdout='{}', stderr='{}'",
@@ -97,21 +126,43 @@ pub async fn stanza_create(stanza: &str) -> Result<()> {
 /// Returns an error if the backup command exits with a non-zero exit code.
 #[instrument(fields(stanza, backup_type = %backup_type))]
 pub async fn backup(stanza: &str, backup_type: BackupType) -> Result<BackupResult> {
+    backup_repo(stanza, backup_type, None).await
+}
+
+/// Run a backup of the given type against a specific repository.
+///
+/// # Errors
+/// Returns an error if the backup command exits with a non-zero exit code.
+#[instrument(fields(stanza, backup_type = %backup_type, ?repo))]
+pub async fn backup_repo(
+    stanza: &str,
+    backup_type: BackupType,
+    repo: Option<u8>,
+) -> Result<BackupResult> {
     let start = std::time::Instant::now();
     let stanza_flag = format!("--stanza={}", stanza);
     let type_flag = format!("--type={}", backup_type);
-    let out = run_pgbackrest(&[&stanza_flag, &type_flag, "backup"]).await?;
+    let mut args: Vec<String> = vec![stanza_flag, type_flag];
+    if let Some(r) = repo {
+        args.push(format!("--repo={}", r));
+    }
+    args.push("backup".into());
+
+    let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run_pgbackrest(&str_args).await?;
 
     if !out.success {
+        let repo_str = repo.map(|r| format!(" repo={}", r)).unwrap_or_default();
         bail!(
-            "pgbackrest backup ({}) failed for stanza '{}': {}",
+            "pgbackrest backup ({}{}) failed for stanza '{}': {}",
             backup_type,
+            repo_str,
             stanza,
             out.error_message()
         );
     }
 
-    let (database_size, repo_size) = match info(Some(stanza)).await {
+    let (database_size, repo_size) = match info_repo(Some(stanza), repo).await {
         Ok(stanzas) => {
             let sizes = stanzas
                 .iter()
@@ -119,7 +170,7 @@ pub async fn backup(stanza: &str, backup_type: BackupType) -> Result<BackupResul
                 .and_then(|s| s.latest_backup())
                 .map(|b| (b.info.size, b.info.repository.size));
             match sizes {
-                Some((db, repo)) => (db, repo),
+                Some((db, r)) => (db, r),
                 None => (None, None),
             }
         }
@@ -128,6 +179,7 @@ pub async fn backup(stanza: &str, backup_type: BackupType) -> Result<BackupResul
 
     Ok(BackupResult {
         stanza: stanza.to_string(),
+        repo,
         backup_type,
         duration: start.elapsed(),
         database_size,
@@ -143,10 +195,19 @@ pub async fn backup(stanza: &str, backup_type: BackupType) -> Result<BackupResul
 ///
 /// # Errors
 /// Returns an error if the pgBackRest restore command fails.
-#[instrument(fields(stanza, delta, ?target))]
-pub async fn restore(stanza: &str, delta: bool, target: Option<RestoreTarget>) -> Result<()> {
+#[instrument(fields(stanza, ?repo, delta, ?target))]
+pub async fn restore(
+    stanza: &str,
+    repo: Option<u8>,
+    delta: bool,
+    target: Option<RestoreTarget>,
+) -> Result<()> {
     let stanza_flag = format!("--stanza={}", stanza);
     let mut args: Vec<String> = vec![stanza_flag, "restore".into()];
+
+    if let Some(r) = repo {
+        args.push(format!("--repo={}", r));
+    }
 
     if delta {
         args.push("--delta".into());
@@ -180,8 +241,10 @@ pub async fn restore(stanza: &str, delta: bool, target: Option<RestoreTarget>) -
     let out = run_pgbackrest(&str_args).await?;
 
     if !out.success {
+        let repo_str = repo.map(|r| format!(" repo={}", r)).unwrap_or_default();
         bail!(
-            "pgbackrest restore failed for stanza '{}': {}",
+            "pgbackrest restore{} failed for stanza '{}': {}",
+            repo_str,
             stanza,
             out.error_message()
         );
@@ -214,16 +277,34 @@ pub async fn check(stanza: &str) -> Result<()> {
 /// Returns an error if backup checksums or repository files fail verification.
 #[instrument(fields(stanza))]
 pub async fn verify(stanza: &str) -> Result<()> {
+    verify_repo(stanza, None).await
+}
+
+/// Run `pgbackrest verify` for a specific repository.
+///
+/// # Errors
+/// Returns an error if backup checksums or repository files fail verification.
+#[instrument(fields(stanza, ?repo))]
+pub async fn verify_repo(stanza: &str, repo: Option<u8>) -> Result<()> {
     let stanza_flag = format!("--stanza={}", stanza);
-    let out = run_pgbackrest(&[&stanza_flag, "verify"]).await?;
+    let mut args: Vec<String> = vec![stanza_flag];
+    if let Some(r) = repo {
+        args.push(format!("--repo={}", r));
+    }
+    args.push("verify".into());
+
+    let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run_pgbackrest(&str_args).await?;
     if !out.success {
+        let repo_str = repo.map(|r| format!(" repo={}", r)).unwrap_or_default();
         bail!(
-            "pgbackrest verify failed for stanza '{}': {}",
+            "pgbackrest verify{} failed for stanza '{}': {}",
+            repo_str,
             stanza,
             out.error_message()
         );
     }
-    info!(stanza, "pgbackrest verify completed successfully");
+    info!(stanza, ?repo, "pgbackrest verify completed successfully");
     Ok(())
 }
 

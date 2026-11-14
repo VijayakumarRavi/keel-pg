@@ -120,7 +120,7 @@ pub async fn detect_cluster(
         );
         restore_interrupted = true;
     } else if non_empty {
-        if verify_pg_control(pgdata) {
+        if verify_pg_control(pgdata).await {
             info!(path = %pgdata.display(), "PGDATA is healthy and non-empty — passing through");
             return Ok(DetectionOutcome {
                 state: ContainerState::DataPresent,
@@ -144,8 +144,21 @@ pub async fn detect_cluster(
     );
 
     let repos_to_check: Vec<u8> = match restore_repo_override {
-        Some(r) => vec![r],
-        None => {
+        Some(1) => {
+            if repo2_enabled {
+                vec![1, 2]
+            } else {
+                vec![1]
+            }
+        }
+        Some(2) => {
+            if repo2_enabled {
+                vec![2, 1]
+            } else {
+                vec![2]
+            }
+        }
+        _ => {
             if repo2_enabled {
                 vec![1, 2]
             } else {
@@ -154,7 +167,7 @@ pub async fn detect_cluster(
         }
     };
 
-    let mut repo1_err: Option<String> = None;
+    let mut repo_errors: Vec<(u8, String)> = Vec::new();
     let mut all_foreign: Vec<String> = Vec::new();
     let mut any_repo_queried = false;
 
@@ -195,10 +208,9 @@ pub async fn detect_cluster(
                 }
             }
             Err(e) => {
-                warn!(repo, error = %e, "failed to query repository");
-                if repo == 1 {
-                    repo1_err = Some(e);
-                }
+                let err_msg = format!("{:#}", e);
+                warn!(repo, error = %err_msg, "failed to query repository");
+                repo_errors.push((repo, err_msg));
             }
         }
     }
@@ -235,15 +247,22 @@ pub async fn detect_cluster(
     }
 
     // If any checked repository failed and we found no backups to restore from:
-    // SAFETY FAIL-SAFE: If Repo 1 (or any configured repo) failed with an error,
+    // SAFETY FAIL-SAFE: If any configured repo failed with an error,
     // we cannot be certain the repository is truly empty. Refuse to init a fresh cluster!
-    if let Some(err) = repo1_err {
+    if !repo_errors.is_empty() {
+        let err_summary = repo_errors
+            .iter()
+            .map(|(r, e)| format!("repo{}: {}", r, e))
+            .collect::<Vec<_>>()
+            .join("; ");
         error!(
-            error = %err,
-            "primary repository query failed and no valid backups found in any repository — aborting to prevent data loss"
+            errors = %err_summary,
+            "one or more repository queries failed and no valid backups found in any repository — aborting to prevent data loss"
         );
         return Ok(DetectionOutcome {
-            state: ContainerState::EmptyRepoFailed { reason: err },
+            state: ContainerState::EmptyRepoFailed {
+                reason: err_summary,
+            },
             target_repo: None,
             restore_interrupted,
         });
@@ -272,40 +291,39 @@ pub async fn detect_cluster(
 }
 
 /// Helper to query stanzas for a specific repository, with disk inspection fallback for posix repo 1.
-async fn query_repo_stanzas(
-    repo: u8,
-    repo1_path: &Path,
-    stanza: &str,
-) -> Result<Vec<StanzaInfo>, String> {
+async fn query_repo_stanzas(repo: u8, repo1_path: &Path, stanza: &str) -> Result<Vec<StanzaInfo>> {
     if repo == 1 && repo1_path.exists() && !repo1_path.is_dir() {
-        return Err(format!(
+        bail!(
             "repository 1 path '{}' is a file, not a directory",
             repo1_path.display()
-        ));
+        );
     }
 
     let repo_path_override = if repo == 1 { Some(repo1_path) } else { None };
-    let mut stanzas = match client::info_repo_with_path(None, Some(repo), repo_path_override).await
-    {
-        Ok(s) => s,
-        Err(e) => return Err(format!("{:#}", e)),
-    };
+    let mut stanzas = client::info_repo_with_path(None, Some(repo), repo_path_override)
+        .await
+        .with_context(|| format!("pgbackrest info failed for repo {}", repo))?;
 
     // Verify stanza and repository status integrity — reject error status codes (e.g. code 99 corrupt/PathOpenError)
     for s in &stanzas {
         if !s.status.is_clean_empty() {
-            return Err(format!(
+            bail!(
                 "repository {} stanza '{}' status error: {} (code {})",
-                repo, s.name, s.status.message, s.status.code
-            ));
+                repo,
+                s.name,
+                s.status.message,
+                s.status.code
+            );
         }
         for r in &s.repo {
             if let Some(ref st) = r.status {
                 if !st.is_clean_empty() {
-                    return Err(format!(
+                    bail!(
                         "repository {} status error: {} (code {})",
-                        r.key, st.message, st.code
-                    ));
+                        r.key,
+                        st.message,
+                        st.code
+                    );
                 }
             }
         }
@@ -363,8 +381,7 @@ async fn query_repo_stanzas(
 ///
 /// Returns `true` if `global/pg_control` exists, has valid minimum size,
 /// and passes `pg_controldata` verification if the tool is present.
-#[must_use]
-pub fn verify_pg_control(pgdata: &Path) -> bool {
+pub async fn verify_pg_control(pgdata: &Path) -> bool {
     let pg_control = pgdata.join("global").join("pg_control");
     if !pg_control.is_file() {
         warn!(path = %pg_control.display(), "global/pg_control is missing");
@@ -390,9 +407,12 @@ pub fn verify_pg_control(pgdata: &Path) -> bool {
     // If pg_controldata is available on the system, run it to verify internal control data checksum/structure.
     // Note: pg_controldata can exit with status 0 even when it reports CRC mismatch or corruption warnings!
     // We must inspect stderr and stdout to ensure the control data is truly valid.
-    match std::process::Command::new("pg_controldata")
+    // We explicitly set LC_ALL=C so output string parsing is locale-independent.
+    match tokio::process::Command::new("pg_controldata")
         .arg(pgdata)
+        .env("LC_ALL", "C")
         .output()
+        .await
     {
         Ok(out) => {
             if !out.status.success() {
@@ -614,18 +634,18 @@ mod tests {
         .contains("oops"));
     }
 
-    #[test]
-    fn test_verify_pg_control() {
+    #[tokio::test]
+    async fn test_verify_pg_control() {
         let tmp = TempDir::new().unwrap();
         // Missing global/pg_control
-        assert!(!verify_pg_control(tmp.path()));
+        assert!(!verify_pg_control(tmp.path()).await);
 
         // Truncated global/pg_control
         let global_dir = tmp.path().join("global");
         std::fs::create_dir(&global_dir).unwrap();
         let pg_control = global_dir.join("pg_control");
         std::fs::write(&pg_control, b"short").unwrap();
-        assert!(!verify_pg_control(tmp.path()));
+        assert!(!verify_pg_control(tmp.path()).await);
 
         // Corrupt global/pg_control (8192 bytes of zeroes with invalid CRC)
         let fake_control = vec![0u8; 8192];
@@ -638,7 +658,7 @@ mod tests {
 
         if has_controldata {
             assert!(
-                !verify_pg_control(tmp.path()),
+                !verify_pg_control(tmp.path()).await,
                 "corrupt zeroes must be rejected by pg_controldata"
             );
         }

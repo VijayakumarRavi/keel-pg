@@ -274,3 +274,28 @@ async fn test_detect_cluster_repo1_failed_with_empty_repo2_aborts_safely() {
         outcome.state
     );
 }
+
+#[tokio::test]
+async fn test_detect_cluster_fallback_ordering_when_repo_override_set() {
+    let pgdata = tempfile::tempdir().unwrap();
+    let repo1 = tempfile::tempdir().unwrap();
+
+    // Repo 1 is empty, repo_override is 1 with repo2 enabled.
+    // It queries Repo 1 first, then falls back to check Repo 2.
+    // When Repo 2 query fails (e.g. key 2 not configured or unreachable S3),
+    // the safety fail-safe ensures it aborts rather than overwriting history with initdb.
+    let outcome = autopgbackrest::state::detect_cluster(
+        pgdata.path(),
+        repo1.path(),
+        "production",
+        Some(1), // prefer 1
+        true,    // repo2 enabled
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        outcome.state,
+        ContainerState::EmptyRepoFailed { .. }
+    ));
+}

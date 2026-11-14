@@ -478,6 +478,75 @@ impl std::fmt::Debug for Config {
     }
 }
 
+fn read_secret_field(direct_var: &str, file_var: &str) -> Result<Option<String>> {
+    if let Ok(path) = std::env::var(file_var) {
+        if !path.trim().is_empty() {
+            let p = std::path::PathBuf::from(path.trim());
+            let content = std::fs::read_to_string(&p).with_context(|| {
+                format!(
+                    "failed to read secret from file specified by {} ({})",
+                    file_var,
+                    p.display()
+                )
+            })?;
+            return Ok(Some(content.trim_end().to_string()));
+        }
+    }
+    match std::env::var(direct_var) {
+        Ok(val) if !val.is_empty() => Ok(Some(val)),
+        _ => Ok(None),
+    }
+}
+
+fn read_secret_with_fallback(
+    primary_direct: &str,
+    primary_file: &str,
+    fallback_direct: Option<&str>,
+    fallback_file: Option<&str>,
+) -> Result<Option<String>> {
+    if let Ok(path) = std::env::var(primary_file) {
+        if !path.trim().is_empty() {
+            let p = std::path::PathBuf::from(path.trim());
+            let content = std::fs::read_to_string(&p).with_context(|| {
+                format!(
+                    "failed to read secret from file specified by {} ({})",
+                    primary_file,
+                    p.display()
+                )
+            })?;
+            return Ok(Some(content.trim_end().to_string()));
+        }
+    }
+    if let Some(ff) = fallback_file {
+        if let Ok(path) = std::env::var(ff) {
+            if !path.trim().is_empty() {
+                let p = std::path::PathBuf::from(path.trim());
+                let content = std::fs::read_to_string(&p).with_context(|| {
+                    format!(
+                        "failed to read secret from file specified by {} ({})",
+                        ff,
+                        p.display()
+                    )
+                })?;
+                return Ok(Some(content.trim_end().to_string()));
+            }
+        }
+    }
+    if let Ok(val) = std::env::var(primary_direct) {
+        if !val.is_empty() {
+            return Ok(Some(val));
+        }
+    }
+    if let Some(fd) = fallback_direct {
+        if let Ok(val) = std::env::var(fd) {
+            if !val.is_empty() {
+                return Ok(Some(val));
+            }
+        }
+    }
+    Ok(None)
+}
+
 impl Config {
     /// Parse configuration from the process environment.
     ///
@@ -486,6 +555,8 @@ impl Config {
         let pguser = std::env::var("POSTGRES_USER")
             .or_else(|_| std::env::var("PGUSER"))
             .unwrap_or_else(|_| "postgres".into());
+
+        let pgpassword = read_secret_field("POSTGRES_PASSWORD", "POSTGRES_PASSWORD_FILE")?;
 
         let pgdatabase = std::env::var("POSTGRES_DB").unwrap_or_else(|_| pguser.clone());
 
@@ -505,17 +576,10 @@ impl Config {
         let pgbackrest_repo1_path = std::env::var("PGBACKREST_REPO1_PATH")
             .unwrap_or_else(|_| pgback_data.to_string_lossy().into_owned());
 
-        let pgbackrest_repo1_cipher_pass = std::env::var("PGBACKREST_REPO1_CIPHER_PASS")
-            .ok()
-            .or_else(|| {
-                std::env::var("PGBACKREST_REPO1_CIPHER_PASS_FILE")
-                    .ok()
-                    .and_then(|path| {
-                        std::fs::read_to_string(path)
-                            .ok()
-                            .map(|s| s.trim_end().to_string())
-                    })
-            });
+        let pgbackrest_repo1_cipher_pass = read_secret_field(
+            "PGBACKREST_REPO1_CIPHER_PASS",
+            "PGBACKREST_REPO1_CIPHER_PASS_FILE",
+        )?;
 
         let pgbackrest_repo1_cipher_type = match std::env::var("PGBACKREST_REPO1_CIPHER_TYPE") {
             Ok(val) => val.parse::<CipherType>()?,
@@ -567,19 +631,12 @@ impl Config {
             .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
             .ok();
 
-        let pgbackrest_repo1_s3_key_secret = std::env::var("PGBACKREST_REPO1_S3_KEY_SECRET")
-            .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
-            .ok()
-            .or_else(|| {
-                std::env::var("PGBACKREST_REPO1_S3_KEY_SECRET_FILE")
-                    .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY_FILE"))
-                    .ok()
-                    .and_then(|path| {
-                        std::fs::read_to_string(path)
-                            .ok()
-                            .map(|s| s.trim_end().to_string())
-                    })
-            });
+        let pgbackrest_repo1_s3_key_secret = read_secret_with_fallback(
+            "PGBACKREST_REPO1_S3_KEY_SECRET",
+            "PGBACKREST_REPO1_S3_KEY_SECRET_FILE",
+            Some("AWS_SECRET_ACCESS_KEY"),
+            Some("AWS_SECRET_ACCESS_KEY_FILE"),
+        )?;
 
         let pgbackrest_repo1_s3_token = std::env::var("PGBACKREST_REPO1_S3_TOKEN")
             .or_else(|_| std::env::var("AWS_SESSION_TOKEN"))
@@ -609,17 +666,10 @@ impl Config {
             }
         };
 
-        let pgbackrest_repo2_cipher_pass = std::env::var("PGBACKREST_REPO2_CIPHER_PASS")
-            .ok()
-            .or_else(|| {
-                std::env::var("PGBACKREST_REPO2_CIPHER_PASS_FILE")
-                    .ok()
-                    .and_then(|path| {
-                        std::fs::read_to_string(path)
-                            .ok()
-                            .map(|s| s.trim_end().to_string())
-                    })
-            });
+        let pgbackrest_repo2_cipher_pass = read_secret_field(
+            "PGBACKREST_REPO2_CIPHER_PASS",
+            "PGBACKREST_REPO2_CIPHER_PASS_FILE",
+        )?;
 
         let pgbackrest_repo2_cipher_type = match std::env::var("PGBACKREST_REPO2_CIPHER_TYPE") {
             Ok(val) => Some(val.parse::<CipherType>()?),
@@ -671,17 +721,10 @@ impl Config {
         let pgbackrest_repo2_s3_endpoint = std::env::var("PGBACKREST_REPO2_S3_ENDPOINT").ok();
         let pgbackrest_repo2_s3_region = std::env::var("PGBACKREST_REPO2_S3_REGION").ok();
         let pgbackrest_repo2_s3_key = std::env::var("PGBACKREST_REPO2_S3_KEY").ok();
-        let pgbackrest_repo2_s3_key_secret = std::env::var("PGBACKREST_REPO2_S3_KEY_SECRET")
-            .ok()
-            .or_else(|| {
-                std::env::var("PGBACKREST_REPO2_S3_KEY_SECRET_FILE")
-                    .ok()
-                    .and_then(|path| {
-                        std::fs::read_to_string(path)
-                            .ok()
-                            .map(|s| s.trim_end().to_string())
-                    })
-            });
+        let pgbackrest_repo2_s3_key_secret = read_secret_field(
+            "PGBACKREST_REPO2_S3_KEY_SECRET",
+            "PGBACKREST_REPO2_S3_KEY_SECRET_FILE",
+        )?;
         let pgbackrest_repo2_s3_token = std::env::var("PGBACKREST_REPO2_S3_TOKEN").ok();
         let pgbackrest_repo2_s3_uri_style = std::env::var("PGBACKREST_REPO2_S3_URI_STYLE")
             .ok()
@@ -697,12 +740,17 @@ impl Config {
                 if r != 1 && r != 2 {
                     bail!("invalid PGBACKREST_RESTORE_REPO '{}', expected 1 or 2", r);
                 }
+                if r == 2 && pgbackrest_repo2_type.is_none() {
+                    bail!("PGBACKREST_RESTORE_REPO is set to 2, but Repo 2 is not configured");
+                }
                 Some(r)
             }
             Err(_) => None,
         };
 
-        // Export secret variables to process environment so subprocesses (pgbackrest / archive_command) inherit them
+        // SAFETY: Modifying process environment variables is safe here because `Config::from_env`
+        // is executed synchronously at startup before secondary threads or background tasks are spawned.
+        // Child processes (pgBackRest and PostgreSQL archive_command) inherit these secrets from environment.
         if let Some(ref p) = pgbackrest_repo1_cipher_pass {
             unsafe { std::env::set_var("PGBACKREST_REPO1_CIPHER_PASS", p) };
         }
@@ -738,15 +786,7 @@ impl Config {
                 .parse::<u16>()
                 .context("PGPORT must be a valid port number")?,
             pguser,
-            pgpassword: std::env::var("POSTGRES_PASSWORD").ok().or_else(|| {
-                std::env::var("POSTGRES_PASSWORD_FILE")
-                    .ok()
-                    .and_then(|path| {
-                        std::fs::read_to_string(path)
-                            .ok()
-                            .map(|s| s.trim_end().to_string())
-                    })
-            }),
+            pgpassword,
             pgdatabase,
             pgback_data,
             pgbackrest_stanza: std::env::var("PGBACKREST_STANZA")

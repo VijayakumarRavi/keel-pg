@@ -159,15 +159,26 @@ pub async fn start(
     let (tx, mut rx) = mpsc::channel::<()>(8);
 
     let cronfile_watch = cronfile.clone();
+    let cronfile_name = cronfile.file_name().map(|n| n.to_os_string());
     let mut watcher: RecommendedWatcher = Watcher::new(
         move |res: notify::Result<Event>| {
             if let Ok(event) = res {
                 use notify::EventKind::*;
-                match event.kind {
-                    Modify(_) | Create(_) | Remove(_) => {
-                        let _ = tx.try_send(());
+                let matches_file = if let Some(ref target_name) = cronfile_name {
+                    event
+                        .paths
+                        .iter()
+                        .any(|p| p.file_name() == Some(target_name.as_os_str()))
+                } else {
+                    true
+                };
+                if matches_file {
+                    match event.kind {
+                        Modify(_) | Create(_) | Remove(_) => {
+                            let _ = tx.try_send(());
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         },
@@ -175,7 +186,16 @@ pub async fn start(
     )
     .context("failed to create inotify watcher")?;
 
-    if cronfile_watch.exists() {
+    let watch_dir = cronfile_watch
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("/etc/pgbackrest"));
+
+    if watch_dir.exists() {
+        if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
+            warn!(error = %e, dir = %watch_dir.display(), "failed to watch cronfile directory — inotify hot-reload disabled");
+        }
+    } else if cronfile_watch.exists() {
         if let Err(e) = watcher.watch(&cronfile_watch, RecursiveMode::NonRecursive) {
             warn!(error = %e, path = %cronfile_watch.display(), "failed to watch cronfile — inotify hot-reload disabled");
         }

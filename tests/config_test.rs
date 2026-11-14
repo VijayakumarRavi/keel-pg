@@ -207,3 +207,29 @@ fn test_zero_retention_repo2_is_error() {
         assert!(Config::from_env().is_err());
     });
 }
+
+#[test]
+fn test_secret_file_missing_is_hard_error() {
+    with_env(
+        &[("POSTGRES_PASSWORD_FILE", "/nonexistent/secret/path/123")],
+        || {
+            assert!(Config::from_env().is_err());
+        },
+    );
+    with_env(
+        &[(
+            "PGBACKREST_REPO1_CIPHER_PASS_FILE",
+            "/nonexistent/cipher/123",
+        )],
+        || {
+            assert!(Config::from_env().is_err());
+        },
+    );
+}
+
+#[test]
+fn test_restore_repo_2_without_repo2_configured_is_error() {
+    with_env(&[("PGBACKREST_RESTORE_REPO", "2")], || {
+        assert!(Config::from_env().is_err());
+    });
+}

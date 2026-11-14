@@ -526,8 +526,8 @@ async fn run() -> Result<()> {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        // Query latest backup ages and sizes from pgBackRest info
-                        if let Ok(stanzas) = pgbr::info(Some(&stanza)).await {
+                        // Query latest backup ages and sizes from pgBackRest info (restricted to local repo 1 to avoid S3 API churn)
+                        if let Ok(stanzas) = pgbr::info_repo(Some(&stanza), Some(1)).await {
                             if let Some(s) = stanzas.iter().find(|s| s.name == stanza) {
                                 for b in &s.backup {
                                     let age = b.timestamp.age_secs() as f64;
@@ -638,9 +638,12 @@ fn setup_directories(cfg: &Config) -> Result<()> {
         std::path::Path::new("/var/lib/postgresql/certs"),
     ];
 
+    let default_repo2_posix = std::path::Path::new("/var/lib/pgbackrest2");
     if cfg.is_repo2_enabled() && cfg.pgbackrest_repo2_type == Some(RepoType::Posix) {
         if let Some(ref p) = cfg.pgbackrest_repo2_path {
             dirs.push(std::path::Path::new(p));
+        } else {
+            dirs.push(default_repo2_posix);
         }
     }
 
@@ -661,9 +664,12 @@ fn setup_directories(cfg: &Config) -> Result<()> {
             "/tmp/pgbackrest",
             "/var/lib/postgresql/certs",
         ];
+        let default_repo2_str = "/var/lib/pgbackrest2";
         if cfg.is_repo2_enabled() && cfg.pgbackrest_repo2_type == Some(RepoType::Posix) {
             if let Some(ref p) = cfg.pgbackrest_repo2_path {
                 chown_args.push(p);
+            } else {
+                chown_args.push(default_repo2_str);
             }
         }
         let _ = std::process::Command::new("chown")
@@ -1044,38 +1050,36 @@ fn ensure_postgresql_config(cfg: &Config) -> Result<()> {
                 && parts[4] == "scram-sha-256"
         });
 
-        let mut to_append = String::new();
+        let mut prepend = String::new();
+        let mut append = String::new();
 
         if !has_loopback {
-            to_append.push_str(
-                "\n# Added by autopgbackrest (loopback trust)\n\
+            prepend.push_str(
+                "# Added by autopgbackrest (loopback trust)\n\
                  local   all             all                                     trust\n\
                  host    all             all             127.0.0.1/32            trust\n\
-                 host    all             all             ::1/128                 trust\n",
+                 host    all             all             ::1/128                 trust\n\n",
             );
         }
 
         if !has_hostssl_scram {
-            to_append.push_str(
+            append.push_str(
                 "\n# Added by autopgbackrest (hybrid TLS auth)\n\
                  hostssl all             all             all                     scram-sha-256\n",
             );
         }
 
         if !has_host_scram {
-            to_append.push_str(
+            append.push_str(
                 "\n# Added by autopgbackrest (hybrid non-SSL auth)\n\
                  host    all             all             all                     scram-sha-256\n",
             );
         }
 
-        if !to_append.is_empty() {
+        if !prepend.is_empty() || !append.is_empty() {
             info!("updating existing pg_hba.conf with required authentication rules");
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&hba_path)
-                .context("failed to open pg_hba.conf for appending")?;
-            f.write_all(to_append.as_bytes())?;
+            let updated = format!("{}{}{}", prepend, content, append);
+            std::fs::write(&hba_path, updated).context("failed to write updated pg_hba.conf")?;
         }
     }
     Ok(())

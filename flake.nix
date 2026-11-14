@@ -16,8 +16,8 @@
       });
     in {
       packages = forAllSystems ({ system, pkgs }: {
-        autopgbackrest = pkgs.rustPlatform.buildRustPackage {
-          pname = "autopgbackrest";
+        keel-pg = pkgs.rustPlatform.buildRustPackage {
+          pname = "keel-pg";
           version = "0.1.0";
           src = pkgs.lib.cleanSource ./.;
 
@@ -39,24 +39,24 @@
           doCheck = false;
 
           meta = with pkgs.lib; {
-            description = "Rust PID-1 operator for autopgbackrest — automated pgBackRest lifecycle management";
-            homepage = "https://github.com/vjpr/autopgbackrest";
+            description = "Rust PID-1 operator for Keel-PG — automated PostgreSQL backup, restore, and lifecycle management for Docker";
+            homepage = "https://git.vjlab.dev/vijay/keel-pg";
             license = licenses.mit;
-            mainProgram = "autopgbackrest";
+            mainProgram = "keel";
           };
         };
-        default = self.packages.${system}.autopgbackrest;
+        default = self.packages.${system}.keel-pg;
       });
 
-      apps = forAllSystems ({ system, pkgs }: {
-        autopgbackrest = {
+      apps = forAllSystems ({ system, pkgs }: rec {
+        keel = {
           type = "app";
-          program = "${self.packages.${system}.autopgbackrest}/bin/autopgbackrest";
+          program = "${self.packages.${system}.keel-pg}/bin/keel";
           meta = {
             description = "Production-ready PostgreSQL operator with automated pgBackRest lifecycle management";
           };
         };
-        default = self.apps.${system}.autopgbackrest;
+        default = keel;
       });
 
       devShells = forAllSystems ({ system, pkgs }: {
@@ -86,7 +86,7 @@
             export PGPORT=''${PGPORT:-5432}
             export PGBACKREST_STANZA=''${PGBACKREST_STANZA:-production}
             if [ -t 1 ] && [ -t 0 ]; then
-              echo "🚀 autopgbackrest dev shell loaded"
+              echo "🚀 keel-pg dev shell loaded"
               echo "  rustc: $(rustc --version 2>/dev/null || echo 'not installed')"
               echo "  cargo: $(cargo --version 2>/dev/null || echo 'not installed')"
               echo "  psql: $(psql --version 2>/dev/null || echo 'not installed')"

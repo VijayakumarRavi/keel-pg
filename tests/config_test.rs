@@ -1,6 +1,6 @@
 //! Unit tests for Config parsing.
 
-use autopgbackrest::config::Config;
+use keel_pg::config::Config;
 use std::sync::Mutex;
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());

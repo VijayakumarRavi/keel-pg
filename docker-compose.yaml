@@ -1,21 +1,21 @@
 # ==============================================================================
-# Auto-pgBackRest - Production-Ready Docker Compose
+# Keel-PG - Production-Ready Docker Compose
 # ==============================================================================
-# Self-healing PostgreSQL database with automated pgBackRest backups,
+# Resilient, self-healing PostgreSQL database with automated pgBackRest backups,
 # zero-touch disaster recovery, embedded cron scheduler, multi-service
 # alerts (Mercurio 150+), and Prometheus metrics.
 # ==============================================================================
 
 services:
   db:
-    image: git.vjlab.dev/vijay/autopgbackrest:18.6
+    image: git.vjlab.dev/vijay/keel-pg:18.6
     # Uncomment to build locally from the repository source:
     # build:
     #   context: .
     #   dockerfile: Dockerfile
     #   args:
     #     POSTGRES_TAG: "18.6"
-    container_name: autopgbackrest-db
+    container_name: keel-pg-db
     restart: unless-stopped
 
     # Graceful shutdown: gives Postgres enough time to complete checkpoints
@@ -97,7 +97,7 @@ services:
 
 volumes:
   pgdata:
-    name: autopgbackrest_pgdata
+    name: keel_pgdata
   pgbackrest:
-    name: autopgbackrest_backups
+    name: keel_backups
 

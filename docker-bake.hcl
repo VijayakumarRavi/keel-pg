@@ -1,9 +1,9 @@
 variable "APP" {
-  default = "git.vjlab.dev/vijay/autopgbackrest"
+  default = "git.vjlab.dev/vijay/keel-pg"
 }
 
 variable "SOURCE" {
-  default = "https://git.vjlab.dev/vijay/autopgbackrest"
+  default = "https://git.vjlab.dev/vijay/keel-pg"
 }
 
 function "pg_tags" {

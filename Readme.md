@@ -1,10 +1,12 @@
+<p align="center">
+  <img src="./assets/logo.png" alt="Keel-PG Logo" width="480">
+</p>
+
 <h1 align="center">
-  <br>
-  Auto-pgBackRest
-  <br>
+  Keel-PG
 </h1>
 
-<h4 align="center">Self-healing PostgreSQL Docker image with automated pgBackRest backups, zero-touch recovery, and embedded Rust supervisor.</h4>
+<h4 align="center">Resilient, self-healing PostgreSQL Docker image with automated pgBackRest backups, zero-touch recovery, and embedded Rust supervisor.</h4>
 
 <p align="center">
   <a href="#overview">Overview</a> •
@@ -25,9 +27,9 @@
 
 ## Overview
 
-**Auto-pgBackRest** brings the automated backup and restore experience of Kubernetes operators (such as the Crunchy Data PostgreSQL Operator) directly to standalone **Docker and Docker Compose** environments.
+**Keel-PG** brings the automated backup and restore experience of Kubernetes operators (such as the Crunchy Data PostgreSQL Operator) directly to standalone **Docker and Docker Compose** environments.
 
-Instead of brittle shell scripts or heavy multi-binary stacks, Auto-pgBackRest is powered by a high-performance, single-binary **Rust PID-1 operator**. It supervises the PostgreSQL daemon, coordinates pgBackRest operations, runs an embedded cron scheduler, delivers multi-platform notifications via **Mercurio** (Apprise-compatible), and exposes Prometheus metrics and zero-false-positive health probes—all while consuming only ~4&nbsp;MB of memory.
+Instead of brittle shell scripts or heavy multi-binary stacks, Keel-PG is powered by a high-performance, single-binary **Rust PID-1 operator**. It supervises the PostgreSQL daemon, coordinates pgBackRest operations, runs an embedded cron scheduler, delivers multi-platform notifications via **Mercurio** (Apprise-compatible), and exposes Prometheus metrics and zero-false-positive health probes—all while consuming only ~4&nbsp;MB of memory.
 
 > [!NOTE]
 > This image is designed for single-node containerized deployments. It is 100% compatible with upstream `postgres` Docker image arguments, environment variables, and Docker secrets.
@@ -53,8 +55,8 @@ Start a production-ready PostgreSQL instance with automated backups using Docker
 
 ```bash
 # 1. Clone the repository
-git clone https://git.vjlab.dev/vijay/autopgbackrest.git
-cd autopgbackrest
+git clone https://git.vjlab.dev/vijay/keel-pg.git
+cd keel-pg
 
 # 2. Copy the sample environment file and configure your credentials
 cp .env.example .env
@@ -78,7 +80,7 @@ curl -sf http://127.0.0.1:9000/metrics
 ```mermaid
 graph TD
     subgraph Container ["Docker Container (PID 1)"]
-        subgraph Operator ["Rust Operator (autopgbackrest)"]
+        subgraph Operator ["Rust Operator (keel)"]
             SIG["Signal Forwarder (PID 1)"]
             STATE["State Machine & Auto-Restore"]
             SCHED["Embedded Cron Scheduler"]
@@ -178,7 +180,7 @@ All settings can be configured via environment variables in `docker-compose.yaml
 
 ### 3. Backup Encryption (At-Rest Security)
 
-Auto-pgBackRest supports transparent repository encryption using AES-256:
+Keel-PG supports transparent repository encryption using AES-256:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -265,7 +267,7 @@ When using remote object storage, backups stream off-host directly to the cloud 
 
 ## Notifications
 
-Auto-pgBackRest embeds the [Mercurio](https://alphajack.github.io/mercurio/) library, giving you Apprise-compatible URL notifications across 150+ services with zero external CLI or Python dependencies.
+Keel-PG embeds the [Mercurio](https://alphajack.github.io/mercurio/) library, giving you Apprise-compatible URL notifications across 150+ services with zero external CLI or Python dependencies.
 
 Configure `NOTIFICATION_URL` with one or multiple URLs:
 
@@ -346,7 +348,7 @@ Save as [`docker-compose.yaml`](docker-compose.yaml):
 ```yaml
 services:
   db:
-    image: git.vjlab.dev/vijay/autopgbackrest:18.6
+    image: git.vjlab.dev/vijay/keel-pg:18.6
     container_name: production_db
     restart: unless-stopped
     stop_signal: SIGTERM
@@ -388,7 +390,7 @@ Backups stream directly to AWS S3, Cloudflare R2, MinIO, or Wasabi without consu
 ```yaml
 services:
   db:
-    image: git.vjlab.dev/vijay/autopgbackrest:18.6
+    image: git.vjlab.dev/vijay/keel-pg:18.6
     container_name: production_db
     restart: unless-stopped
     stop_signal: SIGTERM
@@ -468,7 +470,7 @@ To rewind the database to an exact historical timestamp:
    ```
 2. Clear the corrupted data directory:
    ```bash
-   docker run --rm -v autopgbackrest_pgdata:/data alpine rm -rf /data/*
+   docker run --rm -v keel_pgdata:/data alpine rm -rf /data/*
    ```
 3. Set the recovery target environment variables in your Compose service or run one-off:
    ```yaml
@@ -502,7 +504,7 @@ nix develop --command cargo test --lib
 nix develop --command cargo test --test state_machine_test --test scheduler_test --test schema_test --test config_test
 
 # Run the built binary
-./result/bin/autopgbackrest
+./result/bin/keel
 ```
 
 ### Cargo & Docker Workflow
@@ -521,7 +523,7 @@ cargo test --test health_test -- --test-threads=1 --nocapture
 cargo test --test data_integrity_test -- --test-threads=1 --nocapture
 
 # Build local container image
-docker build -t autopgbackrest:test .
+docker build -t keel-pg:test .
 ```
 
 ### Continuous Integration (Forgejo Actions)

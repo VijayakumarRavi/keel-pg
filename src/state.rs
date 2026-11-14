@@ -83,6 +83,9 @@ pub struct DetectionOutcome {
     pub restore_interrupted: bool,
 }
 
+/// Primary sentinel file marking an active or interrupted restore operation.
+pub const RESTORE_SENTINEL_NAME: &str = ".keel_restore_in_progress";
+
 /// Determine the current [`ContainerState`] by inspecting the filesystem and
 /// the pgBackRest repository.
 ///
@@ -107,13 +110,12 @@ pub async fn detect_cluster(
     restore_repo_override: Option<u8>,
     repo2_enabled: bool,
 ) -> Result<DetectionOutcome> {
-    let sentinel = pgdata.join(".autopgbackrest_restore_in_progress");
-    let sentinel_exists = sentinel.exists();
+    let sentinel = pgdata.join(RESTORE_SENTINEL_NAME);
     let non_empty = is_non_empty(pgdata)?;
 
     let mut restore_interrupted = false;
 
-    if sentinel_exists {
+    if sentinel.exists() {
         warn!(
             path = %sentinel.display(),
             "interrupted restore detected via sentinel — will repair using pgbackrest restore --delta"
@@ -563,7 +565,7 @@ mod tests {
 
     #[test]
     fn test_non_existent_dir() {
-        let dir = std::path::Path::new("/tmp/__does_not_exist_autopgbackrest_test__");
+        let dir = std::path::Path::new("/tmp/__does_not_exist_keel_pg_test__");
         assert!(!is_non_empty(dir).unwrap());
     }
 
@@ -672,13 +674,7 @@ mod tests {
         // Write a valid file to pgdata so it is non-empty
         std::fs::write(pgdata_tmp.path().join("PG_VERSION"), "16").unwrap();
         // Write the sentinel
-        std::fs::write(
-            pgdata_tmp
-                .path()
-                .join(".autopgbackrest_restore_in_progress"),
-            "in progress",
-        )
-        .unwrap();
+        std::fs::write(pgdata_tmp.path().join(RESTORE_SENTINEL_NAME), "in progress").unwrap();
 
         // When detect_cluster runs, sentinel causes restore_interrupted = true
         // And if repo is inaccessible / empty, it will NOT pass through to DataPresent!

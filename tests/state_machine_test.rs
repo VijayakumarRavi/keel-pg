@@ -5,7 +5,7 @@
 //! - `decide()` safety rules
 //! - `ContainerState` display and predicate methods
 
-use autopgbackrest::state::{decide, ContainerState};
+use keel_pg::state::{decide, ContainerState};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ContainerState predicate tests
@@ -150,15 +150,10 @@ async fn test_detect_cluster_healthy_pgdata() {
 
     setup_valid_pgdata(pgdata.path());
 
-    let outcome = autopgbackrest::state::detect_cluster(
-        pgdata.path(),
-        repo.path(),
-        "production",
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let outcome =
+        keel_pg::state::detect_cluster(pgdata.path(), repo.path(), "production", None, false)
+            .await
+            .unwrap();
 
     assert_eq!(outcome.state, ContainerState::DataPresent);
     assert!(!outcome.restore_interrupted);
@@ -176,15 +171,10 @@ async fn test_detect_cluster_corrupt_pg_control_rejects_data_present() {
     let zeroed_control = vec![0u8; 8192];
     std::fs::write(pgdata.path().join("global/pg_control"), &zeroed_control).unwrap();
 
-    let outcome = autopgbackrest::state::detect_cluster(
-        pgdata.path(),
-        repo.path(),
-        "production",
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let outcome =
+        keel_pg::state::detect_cluster(pgdata.path(), repo.path(), "production", None, false)
+            .await
+            .unwrap();
 
     let has_controldata = std::process::Command::new("pg_controldata")
         .arg("--version")
@@ -208,15 +198,10 @@ async fn test_detect_cluster_truncated_pg_control_rejects_data_present() {
     std::fs::create_dir_all(pgdata.path().join("global")).unwrap();
     std::fs::write(pgdata.path().join("global/pg_control"), b"short").unwrap();
 
-    let outcome = autopgbackrest::state::detect_cluster(
-        pgdata.path(),
-        repo.path(),
-        "production",
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let outcome =
+        keel_pg::state::detect_cluster(pgdata.path(), repo.path(), "production", None, false)
+            .await
+            .unwrap();
 
     // Must NOT be DataPresent! Should fail safe and attempt recovery/init.
     assert_ne!(outcome.state, ContainerState::DataPresent);
@@ -230,20 +215,15 @@ async fn test_detect_cluster_sentinel_rejects_data_present_even_with_valid_files
 
     setup_valid_pgdata(pgdata.path());
     std::fs::write(
-        pgdata.path().join(".autopgbackrest_restore_in_progress"),
+        pgdata.path().join(keel_pg::state::RESTORE_SENTINEL_NAME),
         "restore in progress",
     )
     .unwrap();
 
-    let outcome = autopgbackrest::state::detect_cluster(
-        pgdata.path(),
-        repo.path(),
-        "production",
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let outcome =
+        keel_pg::state::detect_cluster(pgdata.path(), repo.path(), "production", None, false)
+            .await
+            .unwrap();
 
     assert_ne!(outcome.state, ContainerState::DataPresent);
     assert!(outcome.restore_interrupted);
@@ -257,7 +237,7 @@ async fn test_detect_cluster_repo1_failed_with_empty_repo2_aborts_safely() {
     // Create a regular file where the backup directory is expected, so pgbackrest info fails
     std::fs::write(corrupt_repo1.path().join("backup"), "corrupt-file-not-dir").unwrap();
 
-    let outcome = autopgbackrest::state::detect_cluster(
+    let outcome = keel_pg::state::detect_cluster(
         pgdata.path(),
         corrupt_repo1.path(),
         "production",
@@ -284,7 +264,7 @@ async fn test_detect_cluster_fallback_ordering_when_repo_override_set() {
     // It queries Repo 1 first, then falls back to check Repo 2.
     // When Repo 2 query fails (e.g. key 2 not configured or unreachable S3),
     // the safety fail-safe ensures it aborts rather than overwriting history with initdb.
-    let outcome = autopgbackrest::state::detect_cluster(
+    let outcome = keel_pg::state::detect_cluster(
         pgdata.path(),
         repo1.path(),
         "production",

@@ -1,6 +1,6 @@
 //! Unit tests for pgbackrest schema parsing.
 
-use autopgbackrest::pgbackrest::schema::*;
+use keel_pg::pgbackrest::schema::*;
 
 const MULTI_STANZA_JSON: &str = r#"[
   {

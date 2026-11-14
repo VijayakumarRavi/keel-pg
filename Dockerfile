@@ -26,7 +26,7 @@ RUN mkdir -p src \
 COPY src ./src
 RUN touch src/main.rs src/lib.rs \
     && cargo build --release \
-    && cp target/release/autopgbackrest /autopgbackrest
+    && cp target/release/keel /keel
 
 # ─── Final stage ─────────────────────────────────────────────────────────────
 FROM postgres:${POSTGRES_TAG}-trixie
@@ -53,9 +53,9 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the Rust operator binary (acts as PID 1 supervisor)
-COPY --from=builder /autopgbackrest /usr/local/bin/autopgbackrest
+COPY --from=builder /keel /usr/local/bin/keel
 
-ENTRYPOINT ["/usr/local/bin/autopgbackrest"]
+ENTRYPOINT ["/usr/local/bin/keel"]
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
     CMD curl -sf http://127.0.0.1:9000/healthz || exit 1

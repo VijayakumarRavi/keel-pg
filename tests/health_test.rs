@@ -1,7 +1,7 @@
 //! Health endpoint and metrics tests.
 //!
 //! These test the HTTP /healthz and /metrics endpoints exposed by the
-//! operator.  They require the `autopgbackrest:test` Docker image.
+//! operator.  They require the `keel-pg:test` Docker image.
 //!
 //! Run with:
 //! ```sh
@@ -11,7 +11,7 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const IMAGE: &str = "autopgbackrest:test";
+const IMAGE: &str = "keel-pg:test";
 
 fn skip_if_no_docker() -> bool {
     let avail = Command::new("docker")
@@ -431,9 +431,9 @@ fn test_readyz_and_healthz_no_false_positives_during_init() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_in_process_metrics_endpoint_with_telemetry_cache() {
-    use autopgbackrest::pgbackrest::client::BackupResult;
-    use autopgbackrest::pgbackrest::schema::BackupType;
-    use autopgbackrest::server::{serve, Metrics, ServerConfig, TelemetryCache};
+    use keel_pg::pgbackrest::client::BackupResult;
+    use keel_pg::pgbackrest::schema::BackupType;
+    use keel_pg::server::{serve, Metrics, ServerConfig, TelemetryCache};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::time::Duration;
@@ -481,27 +481,44 @@ async fn test_in_process_metrics_endpoint_with_telemetry_cache() {
     let sd = Arc::new(AtomicBool::new(true));
     let (tx, rx) = watch::channel(false);
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let server_task = tokio::spawn(serve(config, metrics, cache, pf, sd, rx));
 
-    // Wait for the HTTP server to bind
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    let curl_res = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new("curl")
-            .args([
-                "-s",
-                "--connect-timeout",
-                "2",
-                &format!("http://127.0.0.1:{}/metrics", port),
-            ])
-            .output(),
-    )
-    .await
-    .expect("curl request timed out")
-    .expect("curl execution failed");
-
-    let body = String::from_utf8_lossy(&curl_res.stdout).into_owned();
+    // Poll the server until it binds and responds
+    let mut body = String::new();
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(mut stream) = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port)).await
+        {
+            let req = format!(
+                "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                port
+            );
+            if stream.write_all(req.as_bytes()).await.is_ok() {
+                let _ = stream.shutdown().await;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(200), stream.read(&mut chunk)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let s = String::from_utf8_lossy(&buf);
+                    if s.contains("pgbackrest_last_backup_timestamp_seconds") {
+                        body = s.into_owned();
+                        break;
+                    }
+                }
+                if !body.is_empty() {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     assert!(
         body.contains("pgbackrest_last_backup_timestamp_seconds{repo=\"1\",type=\"full\"}"),

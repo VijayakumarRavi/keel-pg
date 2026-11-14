@@ -1,7 +1,7 @@
 //! Unit tests for the cron scheduler parser (no Docker required).
 
-use autopgbackrest::pgbackrest::schema::BackupType;
-use autopgbackrest::scheduler::{parse_cronfile, CronAction};
+use keel_pg::pgbackrest::schema::BackupType;
+use keel_pg::scheduler::{parse_cronfile, CronAction};
 use std::io::Write;
 use tempfile::NamedTempFile;
 
@@ -97,8 +97,8 @@ fn test_parse_schedule_field_preserved_exactly() {
 
 #[tokio::test]
 async fn test_build_scheduler_with_telemetry_cache() {
-    use autopgbackrest::scheduler::{build_scheduler, SchedulerContext};
-    use autopgbackrest::server::TelemetryCache;
+    use keel_pg::scheduler::{build_scheduler, SchedulerContext};
+    use keel_pg::server::TelemetryCache;
 
     let f = write_cronfile(
         "0 1 * * 0 /usr/local/bin/run-backup.sh full\n\
@@ -127,8 +127,8 @@ async fn test_build_scheduler_with_telemetry_cache() {
 
 #[tokio::test]
 async fn test_build_scheduler_empty_entries() {
-    use autopgbackrest::scheduler::{build_scheduler, SchedulerContext};
-    use autopgbackrest::server::TelemetryCache;
+    use keel_pg::scheduler::{build_scheduler, SchedulerContext};
+    use keel_pg::server::TelemetryCache;
 
     let cache = TelemetryCache::new();
     let context = SchedulerContext {

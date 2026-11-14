@@ -1,4 +1,4 @@
-# Autopgbackrest
+# Keel-PG
 
 Self-contained PostgreSQL container supervisor for Docker environments that replicates automated backup, restore, and lifecycle management without external orchestrators.
 

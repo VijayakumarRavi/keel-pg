@@ -1,10 +1,10 @@
 //! Data integrity integration tests.
 //!
-//! These tests run a real `autopgbackrest` container image to verify that
+//! These tests run a real `keel-pg` container image to verify that
 //! backup and restore operations preserve data correctly across all scenarios.
 //!
-//! **Requirements**: Docker must be available and the image `autopgbackrest:test`
-//! must be built (`docker build -t autopgbackrest:test .` from the repo root).
+//! **Requirements**: Docker must be available and the image `keel-pg:test`
+//! must be built (`docker build -t keel-pg:test .` from the repo root).
 //!
 //! Run with:
 //! ```sh
@@ -19,7 +19,7 @@ use tempfile::TempDir;
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-const IMAGE: &str = "autopgbackrest:test";
+const IMAGE: &str = "keel-pg:test";
 const PG_USER: &str = "postgres";
 const PG_PASSWORD: &str = "testpassword";
 const PG_DB: &str = "testdb";
@@ -884,7 +884,7 @@ fn test_corrupt_repo_safety_abort() {
 }
 
 /// Verify Scenario: Non-empty PGDATA with an EMPTY Backup Repo.
-/// (e.g., migrating an existing PostgreSQL cluster to autopgbackrest).
+/// (e.g., migrating an existing PostgreSQL cluster to keel-pg).
 /// Must NOT re-initialize or wipe PGDATA; must automatically create stanza
 /// and take an initial full backup of the existing cluster.
 #[test]

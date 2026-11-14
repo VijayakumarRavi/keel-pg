@@ -1,17 +1,17 @@
 [package]
-name = "autopgbackrest"
+name = "keel-pg"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Rust PID-1 operator for autopgbackrest — automated pgBackRest lifecycle management for Docker"
+description = "Rust PID-1 operator for Keel-PG — automated PostgreSQL backup, restore, and lifecycle management for Docker"
 license = "MIT"
 
 [[bin]]
-name = "autopgbackrest"
+name = "keel"
 path = "src/main.rs"
 
 [lib]
-name = "autopgbackrest"
+name = "keel_pg"
 path = "src/lib.rs"
 
 [dependencies]

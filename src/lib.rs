@@ -1,6 +1,6 @@
 //! Library surface exported for integration tests.
 //!
-//! Each module is exposed so that `tests/*.rs` can use `autopgbackrest::state::*`
+//! Each module is exposed so that `tests/*.rs` can use `keel_pg::state::*`
 //! etc without needing to re-implement helpers.
 
 pub mod config;

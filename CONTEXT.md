@@ -35,3 +35,7 @@ _Avoid_: Health check, ping, heartbeat
 **Safety Abort**:
 An intentional non-zero container exit triggered when data directory corruption or unreadable backup repositories are detected, preventing accidental overwrite of existing data.
 _Avoid_: Crash loop, failure stop, panic
+
+**Scheduler Context**:
+The execution context that bundles configuration, active repositories, notification endpoints, and telemetry cache handles for scheduled backup jobs.
+_Avoid_: Cron parameters, task bag, options map

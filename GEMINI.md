@@ -21,3 +21,5 @@ We are building a custom PostgreSQL container image strictly for **Docker / Dock
   - Concurrency (managing background `supercronic` without zombie processes).
 - **Immutability:** Assume the container is ephemeral. State lives strictly in mounted volumes (PG data directory and Backup repository).
 - **Fail-Safes:** The entrypoint must not silently fail. If a restore operation corrupts or fails, the container should crash loop loudly rather than starting an empty database and overwriting history.
+- **Zero Warning Suppressions:** Never use shortcuts like `#[allow(...)]`, `@ts-ignore`, or linter silencing flags to bypass compiler or clippy warnings. If a warning triggers, treat it as a design flaw in the code (e.g., data clumps, leaky seams) and refactor the underlying structure.
+- **Telemetry Non-Interference:** Telemetry collection and health checks must never become a bottleneck for PostgreSQL. Enforce consolidated read-only queries with strict connection and statement timeouts.

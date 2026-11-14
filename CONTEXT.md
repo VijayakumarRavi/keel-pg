@@ -1,13 +1,37 @@
-# Autopgbackrest Domain Model & Glossary
+# Autopgbackrest
 
-## Core Concepts
+Self-contained PostgreSQL container supervisor for Docker environments that replicates automated backup, restore, and lifecycle management without external orchestrators.
 
-- **Operator**: The Rust PID-1 supervisor binary (`autopgbackrest`) responsible for container process lifecycle, signal forwarding, pre-flight safety state machine, automatic disaster recovery, cron scheduling, and Prometheus observability.
-- **Stanza**: A pgBackRest configuration unit representing a single PostgreSQL database cluster.
-- **Dual Repository Architecture**:
-  - **Repo 1**: The primary local POSIX storage volume (`/var/lib/pgbackrest`) optimized for low-latency, sub-minute RTO disaster recovery.
-  - **Repo 2**: The secondary remote object store (Amazon S3, Cloudflare R2, MinIO, Ceph) providing offsite disaster recovery if the host/VPS is destroyed.
-- **Restore Sentinel**: A filesystem flag (`.autopgbackrest_restore_in_progress`) in `$PGDATA` that marks an active restore. If a restore is aborted midway (e.g. OOM kill, reboot), the operator uses this sentinel to detect dirty data and execute `pgbackrest restore --delta` on subsequent boot.
-- **Telemetry Cache**: An in-memory, thread-safe cache (`TelemetryCache`) storing the latest backup completion timestamps, compressed repository sizes, original database sizes, and durations per `{backup_type, repo_id}`.
-- **Mirrored Backup Schedule**: Backup jobs (full, differential, incremental) scheduled by the embedded cron daemon to execute sequentially across both Repo 1 and Repo 2.
-- **WAL Archiver Monitor**: Background monitoring task querying PostgreSQL's `pg_stat_archiver` to track WAL archiving failure deltas and trigger Mercurio notification alerts.
+## Language
+
+**Operator**:
+The PID-1 supervisor process responsible for managing the container lifecycle, disaster recovery decisions, scheduled tasks, and database health observability.
+_Avoid_: Sidecar, daemon, controller, agent
+
+**Stanza**:
+A pgBackRest configuration unit representing a single PostgreSQL database cluster and its associated backup sets.
+_Avoid_: Cluster, database instance
+
+**Primary Repository**:
+The primary local filesystem volume where backups and write-ahead logs are stored for low-latency recovery.
+_Avoid_: Local volume, repo1, POSIX storage
+
+**Secondary Repository**:
+The offsite object storage location providing geographical disaster recovery and backup redundancy.
+_Avoid_: Remote volume, S3 repo, repo2, cloud bucket
+
+**Restore Sentinel**:
+A state flag stored in the database directory indicating that a restore operation is currently in flight or was interrupted before completion.
+_Avoid_: Lock file, flag file, marker
+
+**Telemetry Cache**:
+An in-memory store holding the latest backup completion metadata to decouple Prometheus metrics exposition from active backup operations.
+_Avoid_: Metrics buffer, stats cache, telemetry pool
+
+**Engine Probe**:
+A consolidated, read-only database query executed to verify database responsiveness, standby status, and write-ahead log archiving progress.
+_Avoid_: Health check, ping, heartbeat
+
+**Safety Abort**:
+An intentional non-zero container exit triggered when data directory corruption or unreadable backup repositories are detected, preventing accidental overwrite of existing data.
+_Avoid_: Crash loop, failure stop, panic

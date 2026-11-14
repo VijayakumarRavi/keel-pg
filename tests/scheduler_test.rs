@@ -97,7 +97,7 @@ fn test_parse_schedule_field_preserved_exactly() {
 
 #[tokio::test]
 async fn test_build_scheduler_with_telemetry_cache() {
-    use autopgbackrest::scheduler::build_scheduler;
+    use autopgbackrest::scheduler::{build_scheduler, SchedulerContext};
     use autopgbackrest::server::TelemetryCache;
 
     let f = write_cronfile(
@@ -107,17 +107,17 @@ async fn test_build_scheduler_with_telemetry_cache() {
     let entries = parse_cronfile(f.path()).unwrap();
     let cache = TelemetryCache::new();
 
-    let sched = build_scheduler(
-        &entries,
-        "production".to_string(),
-        None,
-        "test-instance",
-        3,
-        &[1, 2],
-        None,
-        Some(cache),
-    )
-    .await;
+    let context = SchedulerContext {
+        stanza: "production".to_string(),
+        instance_name: "test-instance".to_string(),
+        notification_url: None,
+        notification_retries: 3,
+        configured_repos: vec![1, 2],
+        metrics: None,
+        cache: Some(cache),
+    };
+
+    let sched = build_scheduler(&entries, &context).await;
 
     assert!(
         sched.is_ok(),
@@ -127,21 +127,20 @@ async fn test_build_scheduler_with_telemetry_cache() {
 
 #[tokio::test]
 async fn test_build_scheduler_empty_entries() {
-    use autopgbackrest::scheduler::build_scheduler;
+    use autopgbackrest::scheduler::{build_scheduler, SchedulerContext};
     use autopgbackrest::server::TelemetryCache;
 
     let cache = TelemetryCache::new();
-    let sched = build_scheduler(
-        &[],
-        "production".to_string(),
-        None,
-        "test-instance",
-        3,
-        &[1],
-        None,
-        Some(cache),
-    )
-    .await;
+    let context = SchedulerContext {
+        stanza: "production".to_string(),
+        instance_name: "test-instance".to_string(),
+        notification_url: None,
+        notification_retries: 3,
+        configured_repos: vec![1],
+        metrics: None,
+        cache: Some(cache),
+    };
+    let sched = build_scheduler(&[], &context).await;
 
     assert!(sched.is_ok(), "empty entries should succeed and not crash");
 }

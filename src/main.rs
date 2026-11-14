@@ -526,18 +526,18 @@ async fn run() -> Result<()> {
     }
 
     // ── 14. Cron scheduler ────────────────────────────────────────────────────
-    scheduler::start(
-        cfg.cronfile.clone(),
-        cfg.pgbackrest_stanza.clone(),
-        cfg.notification_url.clone(),
-        cfg.instance_name.clone(),
-        cfg.notification_retries,
-        cfg.configured_repos(),
-        Some(metrics.clone()),
-        Some(telemetry_cache.clone()),
-    )
-    .await
-    .context("failed to start cron scheduler")?;
+    let scheduler_context = scheduler::SchedulerContext {
+        stanza: cfg.pgbackrest_stanza.clone(),
+        instance_name: cfg.instance_name.clone(),
+        notification_url: cfg.notification_url.clone(),
+        notification_retries: cfg.notification_retries,
+        configured_repos: cfg.configured_repos(),
+        metrics: Some(metrics.clone()),
+        cache: Some(telemetry_cache.clone()),
+    };
+    scheduler::start(cfg.cronfile.clone(), scheduler_context)
+        .await
+        .context("failed to start cron scheduler")?;
 
     // ── 15. Periodic telemetry & metrics updater ──────────────────────────────
     {

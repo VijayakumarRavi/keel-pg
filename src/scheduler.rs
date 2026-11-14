@@ -121,43 +121,30 @@ pub fn parse_cronfile(path: &Path) -> Result<Vec<CronEntry>> {
     Ok(entries)
 }
 
+/// Execution context and runtime dependencies for scheduled backup jobs.
+#[derive(Clone)]
+pub struct SchedulerContext {
+    pub stanza: String,
+    pub instance_name: String,
+    pub notification_url: Option<String>,
+    pub notification_retries: u32,
+    pub configured_repos: Vec<u8>,
+    pub metrics: Option<crate::server::Metrics>,
+    pub cache: Option<crate::server::TelemetryCache>,
+}
+
 /// Start the scheduler from the given cronfile path.
 ///
 /// Spawns a background task that watches the file for changes and rebuilds
 /// the schedule on modification.
-#[allow(clippy::too_many_arguments)]
-pub async fn start(
-    cronfile: PathBuf,
-    stanza: String,
-    notification_url: Option<String>,
-    instance_name: String,
-    notification_retries: u32,
-    configured_repos: Vec<u8>,
-    metrics: Option<crate::server::Metrics>,
-    cache: Option<crate::server::TelemetryCache>,
-) -> Result<()> {
+pub async fn start(cronfile: PathBuf, context: SchedulerContext) -> Result<()> {
     // Initial load.
     let entries = parse_cronfile(&cronfile).unwrap_or_else(|e| {
         warn!(error = %e, "could not parse cronfile — using built-in defaults");
         default_entries()
     });
 
-    let repos = configured_repos.clone();
-    let m_init = metrics.clone();
-    let c_init = cache.clone();
-    let sched = Arc::new(Mutex::new(
-        build_scheduler(
-            &entries,
-            stanza.clone(),
-            notification_url.clone(),
-            &instance_name,
-            notification_retries,
-            &repos,
-            m_init,
-            c_init,
-        )
-        .await?,
-    ));
+    let sched = Arc::new(Mutex::new(build_scheduler(&entries, &context).await?));
 
     // File-watcher channel.
     let (tx, mut rx) = mpsc::channel::<()>(8);
@@ -206,6 +193,7 @@ pub async fn start(
     }
 
     // Keep watcher alive in a background task.
+    let reload_context = context.clone();
     tokio::spawn(async move {
         let _watcher = watcher; // keep alive
 
@@ -219,18 +207,7 @@ pub async fn start(
                 }
             };
 
-            match build_scheduler(
-                &new_entries,
-                stanza.clone(),
-                notification_url.clone(),
-                &instance_name,
-                notification_retries,
-                &repos,
-                metrics.clone(),
-                cache.clone(),
-            )
-            .await
-            {
+            match build_scheduler(&new_entries, &reload_context).await {
                 Ok(new_sched) => {
                     let mut lock = sched.lock().await;
                     *lock = new_sched;
@@ -247,16 +224,9 @@ pub async fn start(
 }
 
 /// Build a fresh [`JobScheduler`] from the given entries.
-#[allow(clippy::too_many_arguments)]
 pub async fn build_scheduler(
     entries: &[CronEntry],
-    stanza: String,
-    notification_url: Option<String>,
-    instance_name: &str,
-    notification_retries: u32,
-    configured_repos: &[u8],
-    metrics: Option<crate::server::Metrics>,
-    cache: Option<crate::server::TelemetryCache>,
+    context: &SchedulerContext,
 ) -> Result<JobScheduler> {
     let sched = JobScheduler::new()
         .await
@@ -270,20 +240,20 @@ pub async fn build_scheduler(
 
     // Shared concurrency guard: prevents concurrent scheduled jobs from colliding on pgBackRest lock files.
     let op_lock = Arc::new(Mutex::new(()));
-    let repos_list: Vec<u8> = configured_repos.to_vec();
+    let repos_list: Vec<u8> = context.configured_repos.clone();
 
     for entry in entries {
         let action = entry.action.clone();
-        let stanza = stanza.clone();
-        let url = notification_url.clone();
-        let instance = instance_name.to_string();
-        let retries = notification_retries;
+        let stanza = context.stanza.clone();
+        let url = context.notification_url.clone();
+        let instance = context.instance_name.clone();
+        let retries = context.notification_retries;
         let schedule = entry.schedule.clone();
         let job_lock = op_lock.clone();
         let entry_repo = entry.repo;
         let active_repos = repos_list.clone();
-        let job_metrics = metrics.clone();
-        let job_cache = cache.clone();
+        let job_metrics = context.metrics.clone();
+        let job_cache = context.cache.clone();
 
         // tokio-cron-scheduler uses quartz-style 7-field OR standard 5-field.
         // We use the 5-field form with a leading `0` second field.

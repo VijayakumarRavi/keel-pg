@@ -1,6 +1,6 @@
 //! Embedded cron scheduler for pgBackRest backup jobs.
 //!
-//! Reads a crontab-formatted file (same format that supercronic accepted) and
+//! Reads a crontab-formatted file (standard 5-field cron syntax) and
 //! schedules `pgbackrest backup` via `tokio-cron-scheduler`.  Watches the
 //! file with `notify` for inotify-based hot-reload — no restart required when
 //! the schedule changes.

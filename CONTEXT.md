@@ -39,3 +39,9 @@ _Avoid_: Crash loop, failure stop, panic
 **Scheduler Context**:
 The execution context that bundles configuration, active repositories, notification endpoints, and telemetry cache handles for scheduled backup jobs.
 _Avoid_: Cron parameters, task bag, options map
+
+## Architectural Decisions (ADRs)
+
+Key architectural trade-offs and structural invariants are recorded under `docs/adr/`:
+- [0001: Event-Driven Telemetry Cache](./docs/adr/0001-event-driven-telemetry-cache.md): Replaces subprocess polling with in-memory caching and scrape-time age computation.
+- [0002: Restore Sentinel and Safety Aborts](./docs/adr/0002-restore-sentinel-and-safety-aborts.md): Prevents silent data corruption via filesystem sentinels and `pg_controldata` validation.

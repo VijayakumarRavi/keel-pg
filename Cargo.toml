@@ -46,7 +46,7 @@ anyhow = "1"
 thiserror = "2"
 
 # inotify-based file watching for CRONFILE hot-reload
-notify = "6"
+notify = "8"
 
 # Chrono for timestamps
 chrono = { version = "0.4", features = ["serde"] }

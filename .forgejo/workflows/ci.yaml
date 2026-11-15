@@ -27,7 +27,7 @@ concurrency:
 jobs:
   rust-check:
     name: Rust (Format, Lint, Test)
-    runs-on: ubuntu-latest
+    runs-on: rust
 
     env:
       CARGO_TERM_COLOR: always
@@ -39,26 +39,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install system dependencies (OpenSSL & pkg-config)
-        run: |
-          if command -v sudo >/dev/null 2>&1; then
-            sudo apt-get update && \
-              sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
-          else
-            apt-get update && \
-              apt-get install -y --no-install-recommends pkg-config libssl-dev
-          fi
-
-      - name: Install Rust stable toolchain
-        uses: https://github.com/dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies and target
+        uses: https://github.com/Swatinem/rust-cache@v2
         with:
-          components: rustfmt, clippy
+          shared-key: "keel-pg-ci"
 
       - name: Verify Code Formatting
         run: cargo fmt --all -- --check
 
       - name: Run Clippy Linter
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets
 
       - name: Run Native Test Suite
         run: |

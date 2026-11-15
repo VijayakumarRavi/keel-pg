@@ -52,7 +52,7 @@ target "image" {
     "${APP}:${split(".", tag)[0]}"
   ]
 
-  cache-from = ["type=registry,ref=${APP}:buildcache-${split(".", tag)[0]}"]
-  cache-to   = ["type=registry,ref=${APP}:buildcache-${split(".", tag)[0]},mode=max,oci-mediatypes=true"]
+  cache-from = ["type=gha,scope=keel-pg-${split(".", tag)[0]}"]
+  cache-to   = ["type=gha,mode=max,scope=keel-pg-${split(".", tag)[0]}"]
   platforms  = ["linux/amd64", "linux/arm64"]
 }

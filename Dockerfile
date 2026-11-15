@@ -14,18 +14,12 @@ RUN apk add --no-cache \
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./
-
-# Pre-compile dependencies in a cached layer
-RUN mkdir -p src \
-    && echo "pub fn dummy() {}" > src/lib.rs \
-    && echo "fn main() {}" > src/main.rs \
-    && cargo build --release \
-    && rm -rf src
-
-# Build the application
 COPY src ./src
-RUN touch src/main.rs src/lib.rs \
-    && cargo build --release \
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo build --release \
     && cp target/release/keel /keel
 
 # ─── Final stage ─────────────────────────────────────────────────────────────

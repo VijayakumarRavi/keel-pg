@@ -78,7 +78,7 @@ curl -sf http://127.0.0.1:9000/metrics
 ## Architecture
 
 ```mermaid
-graph TD
+flowchart TD
     subgraph Container ["Docker Container (PID 1)"]
         subgraph Operator ["Rust Operator (keel)"]
             SIG["Signal Forwarder (PID 1)"]
@@ -92,14 +92,14 @@ graph TD
         PGB["pgBackRest CLI (gosu postgres)"]
     end
 
-    STATE -->|Pre-flight restore| PGB
-    SCHED -->|Scheduled backup| PGB
-    PG -->|archive_command (WAL)| PGB
-    SIG -->|Signal forwarding| PG
-    NOTIFY -->|Alerts| EXT_NOTIFY["Discord / Slack / Telegram / Ntfy / Webhook"]
-    HTTP -->|/metrics & /healthz| PROM["Prometheus / Docker Healthcheck"]
-    PGB <-->|Push / Pull| REPO[("Backup Repository (Local Disk or S3/GCS/R2)")]
-    PG <-->|Read / Write| DATA[("Postgres Data Directory (PGDATA)")]
+    STATE -->|"Pre-flight restore"| PGB
+    SCHED -->|"Scheduled backup"| PGB
+    PG -->|"archive_command (WAL)"| PGB
+    SIG -->|"Signal forwarding"| PG
+    NOTIFY -->|"Alerts"| EXT_NOTIFY["Discord / Slack / Telegram / Ntfy / Webhook"]
+    HTTP -->|"/metrics & /healthz"| PROM["Prometheus / Docker Healthcheck"]
+    PGB <-->|"Push / Pull"| REPO[("Backup Repository (Local Disk or S3/GCS/R2)")]
+    PG <-->|"Read / Write"| DATA[("Postgres Data Directory (PGDATA)")]
 ```
 
 ---

@@ -29,7 +29,7 @@ tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 tokio-cron-scheduler = "0.15"
 
 # HTTP server for /healthz + /metrics
-axum = { version = "0.7", features = ["tokio"] }
+axum = { version = "0.8", features = ["tokio"] }
 
 # HTTP client for notifications & webhooks (mercurio: 150+ services Apprise-compatible)
 mercurio = { version = "0.2", default-features = false, features = ["all-services", "transport-tokio", "bundle-certificates"] }

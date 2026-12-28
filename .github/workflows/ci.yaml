@@ -12,12 +12,11 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: keel-pg-${{ github.event.number || github.ref }}
-  cancel-in-progress: false
-
 jobs:
   checks:
+    concurrency:
+      group: keel-pg-${{ github.event.number || github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,6 +36,10 @@ jobs:
           just build e2e test-recovery test-s3
 
   publish:
+    # Serialize releases without interrupting an in-flight tag promotion.
+    concurrency:
+      group: keel-pg-release
+      cancel-in-progress: false
     needs: checks
     permissions:
       contents: read

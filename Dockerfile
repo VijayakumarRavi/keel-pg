@@ -3,7 +3,8 @@
 ARG POSTGRES_TAG="18.7"
 
 # ─── Rust builder (statically linked via musl) ──────────────────────────────
-FROM rust:alpine AS builder
+FROM rust:alpine AS rust-base
+FROM rust-base AS builder
 
 RUN apk add --no-cache \
     musl-dev \
@@ -21,7 +22,7 @@ ARG BUILD_PROFILE=release
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git,sharing=locked \
     --mount=type=cache,target=/build/target,id=cargo-target-${TARGETARCH},sharing=locked \
-    cargo build --locked --profile "$BUILD_PROFILE" \
+    CARGO_NET_RETRY=8 CARGO_HTTP_TIMEOUT=180 cargo build --locked --profile "$BUILD_PROFILE" \
     && cp target/$BUILD_PROFILE/keel /keel
 
 # ─── Final stage ─────────────────────────────────────────────────────────────
@@ -40,8 +41,12 @@ ENV PGBACK_DATA=/var/lib/pgbackrest
 # - ca-certificates: TLS root certificates for external notification providers
 # - curl: for container healthcheck probe against the operator's /healthz endpoint
 # Patch the base OS while retaining the PostgreSQL version advertised by Bake.
-RUN export DEBIAN_FRONTEND=noninteractive \
-    && apt-get update \
+# Bootstrap HTTPS before the PostgreSQL base has its own CA certificates.
+RUN --mount=type=bind,from=rust-base,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/keel-ca.crt \
+    export DEBIAN_FRONTEND=noninteractive \
+    && sed -i 's|http://deb.debian.org/|https://deb.debian.org/|g; s|http://apt.postgresql.org/|https://apt.postgresql.org/|g' /etc/apt/sources.list.d/* \
+    && echo 'Acquire::Retries "5"; Acquire::https::CAInfo "/tmp/keel-ca.crt";' > /etc/apt/apt.conf.d/80-keel-retries \
+    && apt-get update --error-on=any \
     && apt-mark hold "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" \
     && apt-get upgrade -y --no-install-recommends \
     && apt-mark unhold "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" \
@@ -53,6 +58,7 @@ RUN export DEBIAN_FRONTEND=noninteractive \
     pgbackrest \
     ca-certificates \
     postgresql-client \
+    && rm /etc/apt/apt.conf.d/80-keel-retries \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 

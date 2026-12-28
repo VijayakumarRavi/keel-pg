@@ -12,6 +12,9 @@ on:
 # The runner can take more than five minutes to fetch the vulnerability database.
 env:
   TRIVY_TIMEOUT: 30m
+  CARGO_NET_RETRY: 8
+  CARGO_HTTP_TIMEOUT: 180
+  CARGO_BUILD_JOBS: 2
 
 concurrency:
   group: keel-pg-${{ forgejo.event.number || forgejo.ref }}

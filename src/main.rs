@@ -1,4 +1,4 @@
-//! Keel-PG — Rust PID-1 operator for Docker PostgreSQL containers.
+//! Keel-PG — Rust operator for Docker PostgreSQL containers.
 //!
 //! # What this does
 //!
@@ -11,14 +11,14 @@
 //!    c. Crashes loudly on any safety-violating condition.
 //! 4. Writes `pgbackrest.conf` if one doesn't already exist.
 //! 5. Writes the SSL certificate.
-//! 6. Writes the initdb hook that appends `postgresql.conf` / `pg_hba.conf`.
+//! 6. Writes the initdb hook that appends `postgresql.conf`.
 //! 7. Spawns PostgreSQL via `docker-entrypoint.sh`.
 //! 8. Waits for PostgreSQL to be ready, then:
 //!    a. Creates/verifies the pgBackRest stanza.
 //!    b. Runs an initial full backup if none exists.
 //! 9. Starts the embedded cron scheduler (hot-reloadable via inotify).
 //! 10. Starts the `/healthz` + `/metrics` HTTP server.
-//! 11. Supervises PostgreSQL — forwards signals, reaps zombies, propagates exits.
+//! 11. Supervises PostgreSQL — forwards signals, propagates exits.
 
 use std::io::Write;
 use std::sync::{
@@ -87,6 +87,7 @@ async fn run() -> Result<()> {
     }
 
     // ── 3. Directory setup ───────────────────────────────────────────────────
+    cfg.install_child_env()?;
     setup_directories(&cfg)?;
 
     // ── 4. pgBackRest config ─────────────────────────────────────────────────
@@ -114,95 +115,6 @@ async fn run() -> Result<()> {
     );
     state::decide(&detection.state)?; // crashes on safety-violating states
 
-    // ── 7. Restore (if needed) ───────────────────────────────────────────────
-    if matches!(
-        detection.state,
-        state::ContainerState::EmptyStanzaFound { .. }
-    ) {
-        let target_repo = detection.target_repo;
-        let restore_target = cfg.restore_target();
-        info!(
-            stanza = %cfg.pgbackrest_stanza,
-            target_repo = ?target_repo,
-            "initiating automatic restore"
-        );
-
-        if let Some(ref url) = cfg.notification_url {
-            let _ = notify::send_restore_start(
-                url,
-                &cfg.instance_name,
-                &cfg.pgbackrest_stanza,
-                target_repo,
-                restore_target.as_ref(),
-                cfg.notification_retries,
-            )
-            .await;
-        }
-
-        // Write sentinel before restore begins
-        let sentinel_path = cfg.pgdata.join(state::RESTORE_SENTINEL_NAME);
-        std::fs::write(&sentinel_path, "restore in progress")
-            .context("failed to write restore sentinel")?;
-
-        let start_time = std::time::Instant::now();
-        match pgbr::restore(
-            &cfg.pgbackrest_stanza,
-            target_repo,
-            true,
-            restore_target.clone(),
-        )
-        .await
-        {
-            Ok(()) => {
-                let duration = start_time.elapsed();
-                let _ = std::fs::remove_file(&sentinel_path);
-                info!(?duration, "restore completed successfully");
-                if let Some(ref url) = cfg.notification_url {
-                    let _ = notify::send_restore_success(
-                        url,
-                        &cfg.instance_name,
-                        &cfg.pgbackrest_stanza,
-                        target_repo,
-                        restore_target.as_ref(),
-                        duration,
-                        cfg.notification_retries,
-                    )
-                    .await;
-                }
-            }
-            Err(e) => {
-                error!(
-                    error = %e,
-                    "RESTORE FAILED — crashing to prevent starting on partial data"
-                );
-                if let Some(ref url) = cfg.notification_url {
-                    let _ = notify::send_restore_failure(
-                        url,
-                        &cfg.instance_name,
-                        &cfg.pgbackrest_stanza,
-                        target_repo,
-                        restore_target.as_ref(),
-                        &e,
-                        cfg.notification_retries,
-                    )
-                    .await;
-                }
-                bail!(
-                    "RESTORE FAILED — crashing to prevent starting on partial data: {:#}",
-                    e
-                );
-            }
-        }
-    }
-
-    // ── 8. Configuration files & hooks ──────────────────────────────────────
-    if matches!(detection.state, state::ContainerState::EmptyRepoEmpty) {
-        write_initdb_hook(&cfg)?;
-    } else {
-        ensure_postgresql_config(&cfg)?;
-    }
-    write_cronfile(&cfg)?;
-
     // ── 9. Shared state for the HTTP server ──────────────────────────────────
     let preflight_done = Arc::new(AtomicBool::new(false));
     let setup_done = Arc::new(AtomicBool::new(false));
@@ -221,6 +133,15 @@ async fn run() -> Result<()> {
         .set(0);
     for repo in &cfg.configured_repos() {
         let repo_str = repo.to_string();
+        for gauge in [
+            &metrics.backup_in_progress,
+            &metrics.backup_consecutive_failures,
+            &metrics.backup_last_success_timestamp_seconds,
+            &metrics.verify_last_success_timestamp_seconds,
+            &metrics.repo_available,
+        ] {
+            gauge.with_label_values(&[&repo_str]).set(0);
+        }
         metrics
             .last_backup_age_secs
             .with_label_values(&["full", &repo_str])
@@ -260,6 +181,84 @@ async fn run() -> Result<()> {
         });
     }
 
+    let restore_start = std::time::Instant::now();
+    let restore_target = cfg.restore_target();
+    let target_repo = detection.target_repo;
+    // ── 7. Restore (if needed) ───────────────────────────────────────────────
+    if matches!(
+        detection.state,
+        state::ContainerState::EmptyStanzaFound { .. }
+    ) {
+        metrics.restore_in_progress.set(1);
+        info!(
+            stanza = %cfg.pgbackrest_stanza,
+            target_repo = ?target_repo,
+            "initiating automatic restore"
+        );
+
+        if let Some(ref url) = cfg.notification_url {
+            let _ = notify::send_restore_start(
+                url,
+                &cfg.instance_name,
+                &cfg.pgbackrest_stanza,
+                target_repo,
+                restore_target.as_ref(),
+                cfg.notification_retries,
+            )
+            .await;
+        }
+
+        // pgBackRest writes backup.manifest during restore and requires an empty initial target.
+        let legacy_marker = cfg.pgdata.join(state::RESTORE_SENTINEL_NAME);
+        if legacy_marker.try_exists()? {
+            std::fs::remove_file(legacy_marker).context("cannot clear legacy restore marker")?;
+        }
+
+        let start_time = std::time::Instant::now();
+        match pgbr::restore(
+            &cfg.pgbackrest_stanza,
+            target_repo,
+            true,
+            restore_target.clone(),
+        )
+        .await
+        {
+            Ok(()) => {
+                info!(elapsed=?start_time.elapsed(), "files restored, waiting for PostgreSQL recovery")
+            }
+            Err(e) => {
+                error!(
+                    error = %e,
+                    "RESTORE FAILED — crashing to prevent starting on partial data"
+                );
+                if let Some(ref url) = cfg.notification_url {
+                    let _ = notify::send_restore_failure(
+                        url,
+                        &cfg.instance_name,
+                        &cfg.pgbackrest_stanza,
+                        target_repo,
+                        restore_target.as_ref(),
+                        &e,
+                        cfg.notification_retries,
+                    )
+                    .await;
+                }
+                bail!(
+                    "RESTORE FAILED — crashing to prevent starting on partial data: {:#}",
+                    e
+                );
+            }
+        }
+    }
+
+    // ── 8. Configuration files & hooks ──────────────────────────────────────
+    if matches!(detection.state, state::ContainerState::EmptyRepoEmpty) {
+        write_initdb_hook(&cfg)?;
+    } else {
+        ensure_postgresql_config(&cfg)?;
+    }
+    write_cronfile(&cfg)?;
+
     // ── 12. Spawn PostgreSQL ──────────────────────────────────────────────────
     info!("spawning PostgreSQL via docker-entrypoint.sh");
     let pg_args = if args.is_empty() {
@@ -286,7 +285,12 @@ async fn run() -> Result<()> {
         let user = cfg.pguser.clone();
         let database = cfg.pgdatabase.clone();
         let password = cfg.pgpassword.clone();
-        let pg_timeout = cfg.pg_readiness_timeout;
+        let recovery_timeout = cfg.recovery_timeout;
+        let pg_timeout = if target_repo.is_some() || cfg.pgdata.join("recovery.signal").exists() {
+            recovery_timeout
+        } else {
+            cfg.pg_readiness_timeout
+        };
         let pg_poll = cfg.pg_readiness_poll_interval;
         let url = cfg.notification_url.clone();
         let instance = cfg.instance_name.clone();
@@ -309,7 +313,7 @@ async fn run() -> Result<()> {
             }
 
             // Wait for PostgreSQL to exit recovery mode (e.g. after a restore or crash recovery).
-            let recovery_deadline = tokio::time::Instant::now() + pg_timeout;
+            let recovery_deadline = tokio::time::Instant::now() + recovery_timeout;
             loop {
                 match postgres::stats::is_in_recovery(
                     &host,
@@ -325,6 +329,7 @@ async fn run() -> Result<()> {
                         break;
                     }
                     Ok(true) => {
+                        metrics.restore_in_progress.set(1);
                         debug!("PostgreSQL is replaying WAL in recovery mode — waiting...");
                     }
                     Err(e) => {
@@ -343,29 +348,10 @@ async fn run() -> Result<()> {
                 tokio::time::sleep(pg_poll).await;
             }
 
-            info!("PostgreSQL is fully ready — executing post-start stanza setup");
-
-            // Query pgBackRest info once on startup after PostgreSQL is ready to populate the cache
-            for repo in &configured_repos {
-                match pgbr::info_repo(Some(&stanza), Some(*repo)).await {
-                    Ok(stanzas) => {
-                        cache.update_from_info(&stanzas, &stanza, *repo);
-                        info!(
-                            stanza = %stanza,
-                            repo = *repo,
-                            "populated telemetry cache from pgbackrest info"
-                        );
-                    }
-                    Err(e) => {
-                        debug!(
-                            stanza = %stanza,
-                            repo = *repo,
-                            error = %e,
-                            "could not query pgbackrest info on startup (may be fresh empty repo)"
-                        );
-                    }
-                }
+            if target_repo.is_none() {
+                metrics.restore_in_progress.set(0);
             }
+            info!("PostgreSQL is fully ready — executing post-start stanza setup");
 
             match initial_state {
                 state::ContainerState::EmptyStanzaFound { backup_count } => {
@@ -400,7 +386,20 @@ async fn run() -> Result<()> {
                         let _ = stx.send(true);
                         std::process::exit(1);
                     }
+                    metrics.restore_in_progress.set(0);
                     sd.store(true, Ordering::SeqCst);
+                    if let Some(ref u) = url {
+                        let _ = notify::send_restore_success(
+                            u,
+                            &instance,
+                            &stanza,
+                            target_repo,
+                            restore_target.as_ref(),
+                            restore_start.elapsed(),
+                            retries,
+                        )
+                        .await;
+                    }
                 }
                 state::ContainerState::EmptyRepoEmpty => {
                     info!(
@@ -435,8 +434,13 @@ async fn run() -> Result<()> {
                                     .with_label_values(&["full", "success"])
                                     .inc();
                                 if let Some(ref url) = url {
-                                    let _ = notify::send_success(url, &instance, &result, retries)
-                                        .await;
+                                    let url = url.clone();
+                                    let instance = instance.clone();
+                                    tokio::spawn(async move {
+                                        let _ =
+                                            notify::send_success(&url, &instance, &result, retries)
+                                                .await;
+                                    });
                                 }
                             }
                             Err(e) => {
@@ -535,9 +539,20 @@ async fn run() -> Result<()> {
         metrics: Some(metrics.clone()),
         cache: Some(telemetry_cache.clone()),
     };
-    scheduler::start(cfg.cronfile.clone(), scheduler_context)
-        .await
-        .context("failed to start cron scheduler")?;
+    let cronfile = cfg.cronfile.clone();
+    let scheduler_data = cfg.pgdata.clone();
+    let catch_up = matches!(detection.state, state::ContainerState::DataPresent);
+    tokio::spawn(async move {
+        while !setup_done.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if let Err(e) =
+            scheduler::start_ready(cronfile, scheduler_context, scheduler_data, catch_up).await
+        {
+            error!(error=%e, "scheduler startup failed");
+            std::process::exit(1);
+        }
+    });
 
     // ── 15. Periodic telemetry & metrics updater ──────────────────────────────
     {
@@ -552,6 +567,7 @@ async fn run() -> Result<()> {
         let instance_name = cfg.instance_name.clone();
         let notification_retries = cfg.notification_retries;
         let mut shutdown = shutdown_rx.clone();
+        let data = cfg.pgdata.clone();
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
@@ -561,6 +577,11 @@ async fn run() -> Result<()> {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
+                        let disk_metrics = metrics.clone();
+                        let path = data.clone();
+                        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || disk_metrics.sample_storage(&path)).await {
+                            debug!(error=%e,"storage sampling failed");
+                        }
                         // Query consolidated PostgreSQL telemetry in a single lightweight execution
                         // with strict statement and connection timeouts. Never runs pgbackrest subprocesses.
                         match postgres::stats::collect_engine_stats(
@@ -571,6 +592,7 @@ async fn run() -> Result<()> {
                             password.as_deref(),
                         ).await {
                             Ok(stats) => {
+                                metrics.replay_lsn_bytes.set(stats.replay_lsn_bytes);
                                 metrics
                                     .wal_archived_total
                                     .with_label_values(&[&stanza])
@@ -675,7 +697,6 @@ fn setup_directories(cfg: &Config) -> Result<()> {
             cfg.pgdata.to_str().unwrap_or(""),
             cfg.pgback_data.to_str().unwrap_or(""),
             "/var/log/pgbackrest",
-            "/etc/pgbackrest",
             "/tmp/pgbackrest",
             "/var/lib/postgresql/certs",
         ];
@@ -696,8 +717,11 @@ fn setup_directories(cfg: &Config) -> Result<()> {
 
 fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
     let conf_path = std::path::Path::new("/etc/pgbackrest/pgbackrest.conf");
-    if conf_path.exists() {
-        info!("pgbackrest.conf already exists — skipping generation");
+    const HEADER: &str = "# Generated by Keel-PG. Remove this header to manage manually.\n";
+    if conf_path.try_exists()?
+        && (conf_path.is_symlink() || !std::fs::read_to_string(conf_path)?.starts_with(HEADER))
+    {
+        info!("using administrator pgbackrest.conf");
         return Ok(());
     }
 
@@ -724,20 +748,11 @@ fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
         if let Some(ref region) = cfg.pgbackrest_repo1_s3_region {
             s3_lines.push_str(&format!("repo1-s3-region={}\n", region));
         }
-        if let Some(ref key) = cfg.pgbackrest_repo1_s3_key {
-            s3_lines.push_str(&format!("repo1-s3-key={}\n", key));
-        }
-        if let Some(ref secret) = cfg.pgbackrest_repo1_s3_key_secret {
-            s3_lines.push_str(&format!("repo1-s3-key-secret={}\n", secret));
-        }
-        if let Some(ref token) = cfg.pgbackrest_repo1_s3_token {
-            s3_lines.push_str(&format!("repo1-s3-token={}\n", token));
-        }
         if let Some(ref uri_style) = cfg.pgbackrest_repo1_s3_uri_style {
             s3_lines.push_str(&format!("repo1-s3-uri-style={}\n", uri_style));
         }
         if let Some(ref verify_tls) = cfg.pgbackrest_repo1_s3_verify_tls {
-            s3_lines.push_str(&format!("repo1-s3-verify-tls={}\n", verify_tls));
+            s3_lines.push_str(&format!("repo1-storage-verify-tls={}\n", verify_tls));
         }
     }
 
@@ -788,20 +803,11 @@ fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
             if let Some(ref region) = cfg.pgbackrest_repo2_s3_region {
                 repo2_lines.push_str(&format!("repo2-s3-region={}\n", region));
             }
-            if let Some(ref key) = cfg.pgbackrest_repo2_s3_key {
-                repo2_lines.push_str(&format!("repo2-s3-key={}\n", key));
-            }
-            if let Some(ref secret) = cfg.pgbackrest_repo2_s3_key_secret {
-                repo2_lines.push_str(&format!("repo2-s3-key-secret={}\n", secret));
-            }
-            if let Some(ref token) = cfg.pgbackrest_repo2_s3_token {
-                repo2_lines.push_str(&format!("repo2-s3-token={}\n", token));
-            }
             if let Some(ref uri_style) = cfg.pgbackrest_repo2_s3_uri_style {
                 repo2_lines.push_str(&format!("repo2-s3-uri-style={}\n", uri_style));
             }
             if let Some(ref verify_tls) = cfg.pgbackrest_repo2_s3_verify_tls {
-                repo2_lines.push_str(&format!("repo2-s3-verify-tls={}\n", verify_tls));
+                repo2_lines.push_str(&format!("repo2-storage-verify-tls={}\n", verify_tls));
             }
         }
     }
@@ -816,7 +822,6 @@ fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
          [global]\n\
          start-fast=y\n\
          archive-async=y\n\
-         archive-push-queue-max=5GiB\n\
          compress-type=bz2\n\
          compress-level=9\n\
          process-max=2\n\
@@ -845,22 +850,34 @@ fn write_pgbackrest_conf(cfg: &Config) -> Result<()> {
         repo2_lines,
     );
 
-    std::fs::write(conf_path, &content)
-        .context("failed to write /etc/pgbackrest/pgbackrest.conf")?;
-
-    // Set permissions: 640, root:postgres.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(conf_path, std::fs::Permissions::from_mode(0o640))
-            .context("failed to chmod pgbackrest.conf")?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = conf_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(HEADER.as_bytes())?;
+        file.write_all(content.as_bytes())?;
+        if nix::unistd::Uid::current().is_root() {
+            let status = std::process::Command::new("chown")
+                .arg("root:postgres")
+                .arg(&tmp)
+                .status()?;
+            anyhow::ensure!(
+                status.success(),
+                "cannot set pgBackRest configuration ownership"
+            );
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, conf_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-
-    if nix::unistd::Uid::current().is_root() {
-        let _ = std::process::Command::new("chown")
-            .args(["root:postgres", "/etc/pgbackrest/pgbackrest.conf"])
-            .status();
-    }
+    result?;
 
     info!("generated /etc/pgbackrest/pgbackrest.conf");
     Ok(())
@@ -936,14 +953,6 @@ ssl=on
 ssl_cert_file = '/var/lib/postgresql/certs/server.crt'
 ssl_key_file = '/var/lib/postgresql/certs/server.key'
 CONF
-
-cat >> "$PGDATA/pg_hba.conf" <<CONF
-local   all             all                                     trust
-host    all             all             127.0.0.1/32            trust
-host    all             all             ::1/128                 trust
-hostssl all             all             all                     scram-sha-256
-host    all             all             all                     scram-sha-256
-CONF
 "#,
         stanza = stanza
     );
@@ -966,16 +975,7 @@ fn write_cronfile(cfg: &Config) -> Result<()> {
         return Ok(());
     }
 
-    let stanza = &cfg.pgbackrest_stanza;
-    let content = format!(
-        "# pgBackRest backup schedule — managed by keel\n\
-         0 1 * * 0 pgbackrest --stanza={stanza} --type=full backup\n\
-         0 1 * * 1-6 pgbackrest --stanza={stanza} --type=diff backup\n\
-         0 2-23 * * * pgbackrest --stanza={stanza} --type=incr backup\n\
-         0 4 * * 0 pgbackrest --stanza={stanza} verify\n",
-        stanza = stanza
-    );
-
+    let content = scheduler::default_schedule(&cfg.pgbackrest_stanza);
     std::fs::write(&cfg.cronfile, &content)
         .with_context(|| format!("failed to write cronfile {}", cfg.cronfile.display()))?;
 
@@ -1030,71 +1030,5 @@ fn ensure_postgresql_config(cfg: &Config) -> Result<()> {
         }
     }
 
-    let hba_path = cfg.pgdata.join("pg_hba.conf");
-    if hba_path.exists() {
-        let content = std::fs::read_to_string(&hba_path).context("failed to read pg_hba.conf")?;
-
-        let has_loopback = content.lines().any(|l| {
-            let parts: Vec<&str> = l.split_whitespace().collect();
-            parts.len() >= 5
-                && parts[0] == "host"
-                && parts[1] == "all"
-                && parts[2] == "all"
-                && parts[3] == "127.0.0.1/32"
-                && parts[4] == "trust"
-        });
-
-        let has_hostssl_scram = content.lines().any(|l| {
-            let parts: Vec<&str> = l.split_whitespace().collect();
-            parts.len() >= 5
-                && parts[0] == "hostssl"
-                && parts[1] == "all"
-                && parts[2] == "all"
-                && parts[3] == "all"
-                && parts[4] == "scram-sha-256"
-        });
-
-        let has_host_scram = content.lines().any(|l| {
-            let parts: Vec<&str> = l.split_whitespace().collect();
-            parts.len() >= 5
-                && parts[0] == "host"
-                && parts[1] == "all"
-                && parts[2] == "all"
-                && parts[3] == "all"
-                && parts[4] == "scram-sha-256"
-        });
-
-        let mut prepend = String::new();
-        let mut append = String::new();
-
-        if !has_loopback {
-            prepend.push_str(
-                "# Added by keel (loopback trust)\n\
-                 local   all             all                                     trust\n\
-                 host    all             all             127.0.0.1/32            trust\n\
-                 host    all             all             ::1/128                 trust\n\n",
-            );
-        }
-
-        if !has_hostssl_scram {
-            append.push_str(
-                "\n# Added by keel (hybrid TLS auth)\n\
-                 hostssl all             all             all                     scram-sha-256\n",
-            );
-        }
-
-        if !has_host_scram {
-            append.push_str(
-                "\n# Added by keel (hybrid non-SSL auth)\n\
-                 host    all             all             all                     scram-sha-256\n",
-            );
-        }
-
-        if !prepend.is_empty() || !append.is_empty() {
-            info!("updating existing pg_hba.conf with required authentication rules");
-            let updated = format!("{}{}{}", prepend, content, append);
-            std::fs::write(&hba_path, updated).context("failed to write updated pg_hba.conf")?;
-        }
-    }
     Ok(())
 }

@@ -17,14 +17,17 @@
 //! 0 2-23 * * *    pgbackrest --stanza=production --type=incr backup
 //! ```
 
+use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::timeout;
 
 use anyhow::{Context, Result};
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, Mutex};
 use tokio_cron_scheduler::{Job, JobScheduler};
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::notify as notifier;
 use crate::pgbackrest::client;
@@ -91,30 +94,44 @@ pub fn parse_cronfile(path: &Path) -> Result<Vec<CronEntry>> {
             continue;
         }
 
-        // Split into at most 6 tokens: 5 cron fields + the rest is the command.
-        let parts: Vec<&str> = line.splitn(6, ' ').collect();
-        if parts.len() < 6 {
-            warn!(
-                line,
-                "skipping malformed crontab line (fewer than 6 fields)"
-            );
+        let mut fields = line.split_whitespace();
+        let schedule = fields.by_ref().take(5).collect::<Vec<_>>().join(" ");
+        let command = fields.collect::<Vec<_>>().join(" ");
+        anyhow::ensure!(!command.is_empty(), "incomplete cron entry");
+        let program = command
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .rsplit('/')
+            .next();
+        if !matches!(program, Some("pgbackrest" | "run-backup.sh")) {
             continue;
         }
-
-        let schedule = parts[0..5].join(" ");
-        let command = parts[5].trim();
-        let repo = extract_repo(command);
-
-        // Recognise backup or verify actions.
-        if let Some(action) = extract_action(command) {
+        expression(&schedule)?;
+        let repo = extract_repo(&command);
+        if command.contains("--repo") {
+            anyhow::ensure!(matches!(repo, Some(1 | 2)), "invalid repository option");
+        }
+        if let Some(action) = extract_action(&command) {
+            if program == Some("pgbackrest") {
+                let verb = if action == CronAction::Verify {
+                    "verify"
+                } else {
+                    "backup"
+                };
+                anyhow::ensure!(
+                    command.split_whitespace().any(|v| v == verb),
+                    "missing pgbackrest action"
+                );
+            }
             entries.push(CronEntry {
                 schedule,
                 action,
-                raw_command: command.to_string(),
+                raw_command: command,
                 repo,
             });
         } else {
-            debug!(command, "skipping non-pgbackrest crontab entry");
+            anyhow::bail!("invalid backup or verify action");
         }
     }
 
@@ -138,13 +155,80 @@ pub struct SchedulerContext {
 /// Spawns a background task that watches the file for changes and rebuilds
 /// the schedule on modification.
 pub async fn start(cronfile: PathBuf, context: SchedulerContext) -> Result<()> {
-    // Initial load.
-    let entries = parse_cronfile(&cronfile).unwrap_or_else(|e| {
-        warn!(error = %e, "could not parse cronfile — using built-in defaults");
-        default_entries()
-    });
+    start_ready(cronfile, context, PathBuf::new(), false).await
+}
 
-    let sched = Arc::new(Mutex::new(build_scheduler(&entries, &context).await?));
+pub async fn start_ready(
+    cronfile: PathBuf,
+    context: SchedulerContext,
+    pgdata: PathBuf,
+    catch_up: bool,
+) -> Result<()> {
+    let entries = parse_cronfile(&cronfile)?;
+    anyhow::ensure!(!entries.is_empty(), "no valid scheduled jobs");
+    let op_lock = Arc::new(Mutex::new(()));
+    let mut sched = build_with_lock(&entries, &context, &op_lock).await?;
+    if let Some(m) = &context.metrics {
+        m.config_reload_success.set(1);
+    }
+    let monitor = context.clone();
+    let monitor_lock = op_lock.clone();
+    let reconcile = Duration::from_secs(crate::config::positive("KEEL_RECONCILE_SECS", 900)?);
+    tokio::spawn(async move {
+        let id = if catch_up {
+            cluster_id(&pgdata).await
+        } else {
+            None
+        };
+        let mut startup = true;
+        loop {
+            for &repo in &monitor.configured_repos {
+                let guard = monitor_lock.lock().await;
+                let info = client::info_repo(Some(&monitor.stanza), Some(repo)).await;
+                let stanza = info.as_ref().ok().and_then(|list| {
+                    list.iter()
+                        .find(|s| s.name == monitor.stanza && s.status.is_ok())
+                });
+                if let Some(m) = &monitor.metrics {
+                    let label = repo.to_string();
+                    m.repo_available
+                        .with_label_values(&[&label])
+                        .set(stanza.is_some() as i64);
+                    if let Some(st) = stanza {
+                        m.backup_last_success_timestamp_seconds
+                            .with_label_values(&[&label])
+                            .set(st.latest_backup().map_or(0, |b| b.timestamp.stop));
+                    }
+                }
+                if let (Some(cache), Some(st)) = (&monitor.cache, stanza) {
+                    cache.update_from_info(std::slice::from_ref(st), &monitor.stanza, repo);
+                }
+                drop(guard);
+                if let (true, Some(system), Some(st)) = (startup, id, stanza) {
+                    if st
+                        .db
+                        .iter()
+                        .max_by_key(|db| db.id)
+                        .and_then(|d| d.system_id)
+                        == Some(system)
+                        && st.has_backups()
+                    {
+                        if let Some(kind) = missed_backup(&entries, repo, st, Utc::now()) {
+                            info!(repo, %kind, "catching up missed backup");
+                            tokio::spawn(run_job(
+                                monitor.clone(),
+                                monitor_lock.clone(),
+                                CronAction::Backup(kind),
+                                repo,
+                            ));
+                        }
+                    }
+                }
+            }
+            startup = false;
+            tokio::time::sleep(reconcile).await;
+        }
+    });
 
     // File-watcher channel.
     let (tx, mut rx) = mpsc::channel::<()>(8);
@@ -198,19 +282,35 @@ pub async fn start(cronfile: PathBuf, context: SchedulerContext) -> Result<()> {
         let _watcher = watcher; // keep alive
 
         while let Some(()) = rx.recv().await {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            while rx.try_recv().is_ok() {}
+            if let Some(m) = &reload_context.metrics {
+                m.config_reload_success.set(0);
+            }
             info!(path = %cronfile.display(), "cronfile changed — reloading schedule");
             let new_entries = match parse_cronfile(&cronfile) {
-                Ok(e) => e,
+                Ok(e) if !e.is_empty() => e,
+                Ok(_) => {
+                    error!("empty cronfile rejected, keeping old schedule");
+                    continue;
+                }
                 Err(e) => {
                     error!(error = %e, "failed to parse updated cronfile — keeping old schedule");
                     continue;
                 }
             };
 
-            match build_scheduler(&new_entries, &reload_context).await {
-                Ok(new_sched) => {
-                    let mut lock = sched.lock().await;
-                    *lock = new_sched;
+            match build_with_lock(&new_entries, &reload_context, &op_lock).await {
+                Ok(mut new_sched) => {
+                    if let Err(e) = sched.shutdown().await {
+                        error!(error = %e, "failed to stop previous scheduler");
+                        let _ = new_sched.shutdown().await;
+                        continue;
+                    }
+                    sched = new_sched;
+                    if let Some(m) = &reload_context.metrics {
+                        m.config_reload_success.set(1);
+                    }
                     info!("scheduler reloaded successfully");
                 }
                 Err(e) => {
@@ -228,6 +328,14 @@ pub async fn build_scheduler(
     entries: &[CronEntry],
     context: &SchedulerContext,
 ) -> Result<JobScheduler> {
+    build_with_lock(entries, context, &Arc::new(Mutex::new(()))).await
+}
+
+async fn build_with_lock(
+    entries: &[CronEntry],
+    context: &SchedulerContext,
+    op_lock: &Arc<Mutex<()>>,
+) -> Result<JobScheduler> {
     let sched = JobScheduler::new()
         .await
         .context("failed to create JobScheduler")?;
@@ -238,120 +346,36 @@ pub async fn build_scheduler(
         return Ok(sched);
     }
 
-    // Shared concurrency guard: prevents concurrent scheduled jobs from colliding on pgBackRest lock files.
-    let op_lock = Arc::new(Mutex::new(()));
-    let repos_list: Vec<u8> = context.configured_repos.clone();
-
     for entry in entries {
+        let repos = if let Some(repo) = entry.repo {
+            anyhow::ensure!(
+                context.configured_repos.contains(&repo),
+                "unconfigured repository {repo}"
+            );
+            vec![repo]
+        } else if context.configured_repos.is_empty() {
+            vec![1]
+        } else {
+            context.configured_repos.clone()
+        };
         let action = entry.action.clone();
-        let stanza = context.stanza.clone();
-        let url = context.notification_url.clone();
-        let instance = context.instance_name.clone();
-        let retries = context.notification_retries;
-        let schedule = entry.schedule.clone();
-        let job_lock = op_lock.clone();
-        let entry_repo = entry.repo;
-        let active_repos = repos_list.clone();
-        let job_metrics = context.metrics.clone();
-        let job_cache = context.cache.clone();
-
-        // tokio-cron-scheduler uses quartz-style 7-field OR standard 5-field.
-        // We use the 5-field form with a leading `0` second field.
-        let quartz_expr = format!("0 {}", schedule);
-
-        let job = Job::new_async(quartz_expr.as_str(), move |_uuid, _lock| {
-            let act = action.clone();
-            let stanza = stanza.clone();
-            let url = url.clone();
-            let instance = instance.clone();
-            let lock = job_lock.clone();
-            let repos = active_repos.clone();
-            let m = job_metrics.clone();
-            let c = job_cache.clone();
-
+        let ctx = context.clone();
+        let lock = op_lock.clone();
+        let quartz_expr = format!("0 {}", entry.schedule);
+        let job = Job::new_async(quartz_expr.as_str(), move |_, _| {
+            let mut jobs = tokio::task::JoinSet::new();
+            for &repo in &repos {
+                jobs.spawn(run_job(ctx.clone(), lock.clone(), action.clone(), repo));
+            }
             Box::pin(async move {
-                let Ok(_guard) = lock.try_lock() else {
-                    warn!(
-                        action = %act,
-                        stanza = %stanza,
-                        "another backup or verify operation is currently in progress — skipping scheduled run"
-                    );
-                    return;
-                };
-
-                let target_repos: Vec<Option<u8>> = match entry_repo {
-                    Some(r) => vec![Some(r)],
-                    None => {
-                        if repos.is_empty() {
-                            vec![None]
-                        } else {
-                            repos.iter().map(|&r| Some(r)).collect()
-                        }
-                    }
-                };
-
-                match act {
-                    CronAction::Backup(bt) => {
-                        for repo in target_repos {
-                            info!(?bt, ?repo, stanza = %stanza, "cron-triggered backup starting");
-                            match client::backup_repo(&stanza, bt.clone(), repo).await {
-                                Ok(result) => {
-                                    info!(
-                                        ?repo,
-                                        duration = ?result.duration,
-                                        "backup completed successfully"
-                                    );
-                                    if let Some(ref cache) = c {
-                                        cache.record_backup(&result, repo.unwrap_or(1));
-                                    }
-                                    if let Some(ref metrics) = m {
-                                        metrics
-                                            .backup_runs_total
-                                            .with_label_values(&[&bt.to_string(), "success"])
-                                            .inc();
-                                    }
-                                    if let Some(ref url) = url {
-                                        let _ = notifier::send_success(url, &instance, &result, retries).await;
-                                    }
-                                }
-                                Err(e) => {
-                                    error!(?repo, error = %e, "cron-triggered backup failed");
-                                    if let Some(ref metrics) = m {
-                                        metrics
-                                            .backup_runs_total
-                                            .with_label_values(&[&bt.to_string(), "failure"])
-                                            .inc();
-                                    }
-                                    if let Some(ref url) = url {
-                                        let _ = notifier::send_failure(url, &instance, &bt, repo, &e, retries).await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    CronAction::Verify => {
-                        for repo in target_repos {
-                            info!(?repo, stanza = %stanza, "cron-triggered backup verification starting");
-                            match client::verify_repo(&stanza, repo).await {
-                                Ok(()) => {
-                                    info!(?repo, stanza = %stanza, "cron-triggered verification completed successfully");
-                                    if let Some(ref url) = url {
-                                        let _ = notifier::send_verify_success(url, &instance, &stanza, repo, retries).await;
-                                    }
-                                }
-                                Err(e) => {
-                                    error!(?repo, error = %e, stanza = %stanza, "cron-triggered verification failed");
-                                    if let Some(ref url) = url {
-                                        let _ = notifier::send_verify_failure(url, &instance, &stanza, repo, &e, retries).await;
-                                    }
-                                }
-                            }
-                        }
+                while let Some(result) = jobs.join_next().await {
+                    if let Err(e) = result {
+                        error!(error=%e,"scheduled job failed");
                     }
                 }
             })
         })
-        .with_context(|| format!("invalid cron expression: {}", quartz_expr))?;
+        .with_context(|| format!("invalid cron expression: {quartz_expr}"))?;
 
         sched
             .add(job)
@@ -364,34 +388,212 @@ pub async fn build_scheduler(
     Ok(sched)
 }
 
-/// Default backup and verify schedule (mirrors production standard defaults).
-fn default_entries() -> Vec<CronEntry> {
-    vec![
-        CronEntry {
-            schedule: "0 1 * * 0".into(),
-            action: CronAction::Backup(BackupType::Full),
-            raw_command: "pgbackrest --stanza=production --type=full backup".into(),
-            repo: None,
-        },
-        CronEntry {
-            schedule: "0 1 * * 1-6".into(),
-            action: CronAction::Backup(BackupType::Diff),
-            raw_command: "pgbackrest --stanza=production --type=diff backup".into(),
-            repo: None,
-        },
-        CronEntry {
-            schedule: "0 2-23 * * *".into(),
-            action: CronAction::Backup(BackupType::Incr),
-            raw_command: "pgbackrest --stanza=production --type=incr backup".into(),
-            repo: None,
-        },
-        CronEntry {
-            schedule: "0 4 * * 0".into(),
-            action: CronAction::Verify,
-            raw_command: "pgbackrest --stanza=production verify".into(),
-            repo: None,
-        },
+#[must_use]
+pub fn default_schedule(stanza: &str) -> String {
+    format!(
+        "# Backup schedule managed by Keel-PG\n\
+        0 1 * * 0 pgbackrest --stanza={stanza} --type=full backup\n\
+        0 1 * * 1-6 pgbackrest --stanza={stanza} --type=diff backup\n\
+        0 2-23 * * * pgbackrest --stanza={stanza} --type=incr backup\n\
+        30 4 * * 0 pgbackrest --stanza={stanza} verify\n"
+    )
+}
+
+fn expression(schedule: &str) -> Result<croner::Cron> {
+    Ok(croner::parser::CronParser::builder()
+        .dom_and_dow(true)
+        .build()
+        .parse(schedule)?)
+}
+
+async fn cluster_id(pgdata: &Path) -> Option<u64> {
+    let output = timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new("pg_controldata")
+            .env("LC_ALL", "C")
+            .arg(pgdata)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Database system identifier:")?
+                .trim()
+                .parse()
+                .ok()
+        })
+}
+
+fn missed_backup(
+    entries: &[CronEntry],
+    repo: u8,
+    st: &crate::pgbackrest::schema::StanzaInfo,
+    now: chrono::DateTime<Utc>,
+) -> Option<BackupType> {
+    // A stronger backup satisfies weaker schedules up to its completion.
+    for kind in [BackupType::Full, BackupType::Diff, BackupType::Incr] {
+        let last = st
+            .backup
+            .iter()
+            .filter(|b| {
+                b.backup_type == BackupType::Full
+                    || b.backup_type == kind
+                    || kind == BackupType::Incr
+            })
+            .map(|b| b.timestamp.stop)
+            .max()?;
+        let overdue = entries
+            .iter()
+            .filter(|e| e.repo.map_or(true, |r| r == repo) && e.backup_type() == Some(&kind))
+            .any(|entry| {
+                expression(&entry.schedule)
+                    .ok()
+                    .and_then(|cron| cron.find_previous_occurrence(&now, true).ok())
+                    .is_some_and(|t| t.timestamp() > last)
+            });
+        if overdue {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+fn transient(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}").to_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "temporarily unavailable",
+        "could not acquire lock",
+        "unable to acquire lock",
+        "service unavailable",
+        "slowdown",
+        "network is unreachable",
+        "[503]",
+        "[429]",
     ]
+    .iter()
+    .any(|text| message.contains(text))
+}
+
+async fn run_job(ctx: SchedulerContext, lock: Arc<Mutex<()>>, action: CronAction, repo: u8) {
+    let label = repo.to_string();
+    let labels = &[label.as_str()];
+    let job_label = action.to_string();
+    let mut backoff = [60, 300, 900, 1800].into_iter();
+    if let Some(m) = &ctx.metrics {
+        m.scheduler_last_run_timestamp_seconds
+            .set(Utc::now().timestamp());
+    }
+    loop {
+        let guard = match lock.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                if let Some(m) = &ctx.metrics {
+                    m.job_delayed_total
+                        .with_label_values(&[&label, &job_label])
+                        .inc();
+                }
+                let Ok(g) = timeout(Duration::from_secs(1800), lock.lock()).await else {
+                    if let Some(m) = &ctx.metrics {
+                        m.backup_skipped_total
+                            .with_label_values(&[&label, &job_label])
+                            .inc();
+                    }
+                    warn!(repo,%action,"job queue deadline exceeded");
+                    return;
+                };
+                g
+            }
+        };
+        let result = match &action {
+            CronAction::Backup(kind) => {
+                info!(repo,%kind, "cron-triggered backup starting");
+                if let Some(m) = &ctx.metrics {
+                    m.backup_in_progress.with_label_values(labels).set(1);
+                }
+                let result = client::backup_repo(&ctx.stanza, kind.clone(), Some(repo)).await;
+                if let Some(m) = &ctx.metrics {
+                    m.backup_in_progress.with_label_values(labels).set(0);
+                    let failed = m.backup_consecutive_failures.with_label_values(labels);
+                    let outcome = if result.is_ok() {
+                        m.backup_last_success_timestamp_seconds
+                            .with_label_values(labels)
+                            .set(Utc::now().timestamp());
+                        failed.set(0);
+                        "success"
+                    } else {
+                        failed.inc();
+                        "failure"
+                    };
+                    m.backup_runs_total
+                        .with_label_values(&[&kind.to_string(), outcome])
+                        .inc();
+                }
+                if let (Some(cache), Ok(record)) = (&ctx.cache, &result) {
+                    cache.record_backup(record, repo);
+                }
+                result.map(Some)
+            }
+            CronAction::Verify => {
+                let result = client::verify_repo(&ctx.stanza, Some(repo)).await;
+                if let (Some(m), Ok(())) = (&ctx.metrics, &result) {
+                    m.verify_last_success_timestamp_seconds
+                        .with_label_values(labels)
+                        .set(Utc::now().timestamp());
+                }
+                result.map(|_| None)
+            }
+        };
+        drop(guard);
+        if let Err(e) = &result {
+            error!(repo,%action,error=%e,"scheduled operation failed");
+            if matches!(action, CronAction::Backup(_)) && transient(e) {
+                if let Some(delay) = backoff.next() {
+                    warn!(repo, delay, "retrying transient backup failure");
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    continue;
+                }
+            }
+        }
+        if let Some(url) = &ctx.notification_url {
+            let retries = ctx.notification_retries;
+            let instance = &ctx.instance_name;
+            let _ = match (&action, result) {
+                (_, Ok(Some(record))) => {
+                    notifier::send_success(url, instance, &record, retries).await
+                }
+                (_, Ok(None)) => {
+                    notifier::send_verify_success(url, instance, &ctx.stanza, Some(repo), retries)
+                        .await
+                }
+                (CronAction::Backup(kind), Err(e)) => {
+                    notifier::send_failure(url, instance, kind, Some(repo), &e, retries).await
+                }
+                (CronAction::Verify, Err(e)) => {
+                    notifier::send_verify_failure(
+                        url,
+                        instance,
+                        &ctx.stanza,
+                        Some(repo),
+                        &e,
+                        retries,
+                    )
+                    .await
+                }
+            };
+        }
+        break;
+    }
 }
 
 /// Extract optional `--repo` argument from command string.
@@ -466,6 +668,33 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn retries_only_transient_errors() {
+        assert!(transient(&anyhow::anyhow!("connection reset by peer")));
+        assert!(!transient(&anyhow::anyhow!("invalid cipher passphrase")));
+    }
+
+    #[test]
+    fn catch_up_observes_repo_and_completed_full() {
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "0\t1  * * * pgbackrest --repo=2 --type=diff backup",
+        )
+        .unwrap();
+        let entries = parse_cronfile(file.path()).unwrap();
+        let st = serde_json::from_str(r#"{"name":"production","status":{"code":0,"message":"ok"},
+            "backup":[{"label":"a","type":"full","timestamp":{"start":0,"stop":4000},"info":{"repository":{}}}]}"#).unwrap();
+        let today = chrono::DateTime::from_timestamp(5000, 0).unwrap();
+        let tomorrow = today + chrono::Duration::days(1);
+        assert_eq!(missed_backup(&entries, 2, &st, today), None);
+        assert_eq!(missed_backup(&entries, 1, &st, tomorrow), None);
+        assert_eq!(
+            missed_backup(&entries, 2, &st, tomorrow),
+            Some(BackupType::Diff)
+        );
+    }
 
     #[test]
     fn test_extract_backup_type_type_flag() {
@@ -582,7 +811,9 @@ mod tests {
 
     #[test]
     fn test_default_entries_are_sane() {
-        let defaults = default_entries();
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), default_schedule("production")).unwrap();
+        let defaults = parse_cronfile(file.path()).unwrap();
         assert_eq!(defaults.len(), 4);
         assert_eq!(defaults[0].action, CronAction::Backup(BackupType::Full));
         assert_eq!(defaults[3].action, CronAction::Verify);

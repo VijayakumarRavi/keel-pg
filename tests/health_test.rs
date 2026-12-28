@@ -22,6 +22,10 @@ fn skip_if_no_docker() -> bool {
         .map(|s| s.success())
         .unwrap_or(false);
     if !avail {
+        assert!(
+            std::env::var_os("KEEL_REQUIRE_CONTAINER_TESTS").is_none(),
+            "required container runtime or image unavailable"
+        );
         eprintln!("SKIP: Docker not available");
     }
     !avail
@@ -36,6 +40,10 @@ fn skip_if_no_image() -> bool {
         .map(|s| s.success())
         .unwrap_or(false);
     if !avail {
+        assert!(
+            std::env::var_os("KEEL_REQUIRE_CONTAINER_TESTS").is_none(),
+            "required container runtime or image unavailable"
+        );
         eprintln!("SKIP: image '{}' not found", IMAGE);
     }
     !avail
@@ -47,7 +55,7 @@ fn start_container(name: &str, pgdata: &str, pgback: &str, host_port: u16) -> St
     let pgback_path = format!("{}:/var/lib/pgbackrest", pgback);
     let port_map = format!("{}:9000", host_port);
 
-    Command::new("docker")
+    let result = Command::new("docker")
         .args([
             "run",
             "-d",
@@ -69,13 +77,18 @@ fn start_container(name: &str, pgdata: &str, pgback: &str, host_port: u16) -> St
         ])
         .output()
         .expect("docker run");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 
     name.to_string()
 }
 
 fn stop_container(name: &str) {
     Command::new("docker")
-        .args(["rm", "-f", name])
+        .args(["rm", "-f", "-v", name])
         .output()
         .ok();
 }

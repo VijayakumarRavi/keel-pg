@@ -327,6 +327,7 @@ pub struct Config {
     // ── Timeouts / tuning ────────────────────────────────────────────────────
     /// How long to wait for PostgreSQL to become ready after starting it.
     pub pg_readiness_timeout: Duration,
+    pub recovery_timeout: Duration,
     /// Polling interval while waiting for PostgreSQL.
     pub pg_readiness_poll_interval: Duration,
 }
@@ -547,7 +548,118 @@ fn read_secret_with_fallback(
     Ok(None)
 }
 
+pub(crate) const COMMAND_TIMEOUTS: [(&str, u64); 6] = [
+    ("KEEL_INFO_TIMEOUT_SECS", 60),
+    ("KEEL_STANZA_CREATE_TIMEOUT_SECS", 120),
+    ("KEEL_CHECK_TIMEOUT_SECS", 300),
+    ("KEEL_BACKUP_TIMEOUT_SECS", 21600),
+    ("KEEL_RESTORE_TIMEOUT_SECS", 43200),
+    ("KEEL_VERIFY_TIMEOUT_SECS", 43200),
+];
+
+pub(crate) fn positive(name: &str, default: u64) -> Result<u64> {
+    let Some(raw) = std::env::var_os(name) else {
+        return Ok(default);
+    };
+    let value = raw
+        .to_string_lossy()
+        .parse::<u32>()
+        .with_context(|| format!("{name} must be a positive integer"))?;
+    anyhow::ensure!(value > 0, "{name} must be positive");
+    Ok(value.into())
+}
+
+fn validate_target(kind: Option<RestoreType>, target: Option<&str>) -> Result<()> {
+    if kind == Some(RestoreType::Immediate) {
+        anyhow::ensure!(
+            target.is_none(),
+            "immediate recovery does not accept PGBACKREST_RESTORE_TARGET"
+        );
+        return Ok(());
+    }
+    if kind.is_none() && target.is_none() {
+        return Ok(());
+    }
+    let value = target
+        .filter(|v| !v.trim().is_empty() && !v.contains(['\r', '\n']))
+        .context("PGBACKREST_RESTORE_TARGET is required")?;
+    match kind.unwrap_or_default() {
+        RestoreType::Time => {
+            let valid = chrono::DateTime::parse_from_rfc3339(value).is_ok()
+                || chrono::DateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f%#z").is_ok()
+                || chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").is_ok();
+            anyhow::ensure!(valid, "invalid recovery timestamp");
+        }
+        RestoreType::Lsn => {
+            let (hi, lo) = value.split_once('/').context("expected recovery LSN X/Y")?;
+            for part in [hi, lo] {
+                anyhow::ensure!(
+                    (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid recovery LSN"
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// One immutable snapshot for the operator and PostgreSQL archive subprocesses.
+static CHILD_ENV: std::sync::OnceLock<Vec<(&'static str, String)>> = std::sync::OnceLock::new();
+
+pub fn configure_child(cmd: &mut tokio::process::Command) {
+    for key in [
+        "PGBACKREST_RESTORE_TYPE",
+        "PGBACKREST_RESTORE_TARGET",
+        "PGBACKREST_RESTORE_REPO",
+        "PGBACKREST_REPO1_CIPHER_PASS_FILE",
+        "PGBACKREST_REPO2_CIPHER_PASS_FILE",
+        "PGBACKREST_REPO1_S3_KEY_SECRET_FILE",
+        "PGBACKREST_REPO2_S3_KEY_SECRET_FILE",
+        "PGBACKREST_REPO1_S3_VERIFY_TLS",
+        "PGBACKREST_REPO2_S3_VERIFY_TLS",
+    ] {
+        cmd.env_remove(key);
+    }
+    if let Some(vars) = CHILD_ENV.get() {
+        for (key, value) in vars {
+            cmd.env(key, value);
+        }
+    }
+}
+
 impl Config {
+    pub fn install_child_env(&self) -> Result<()> {
+        let vars = [
+            (
+                "PGBACKREST_REPO1_CIPHER_PASS",
+                &self.pgbackrest_repo1_cipher_pass,
+            ),
+            (
+                "PGBACKREST_REPO2_CIPHER_PASS",
+                &self.pgbackrest_repo2_cipher_pass,
+            ),
+            (
+                "PGBACKREST_REPO1_S3_KEY_SECRET",
+                &self.pgbackrest_repo1_s3_key_secret,
+            ),
+            (
+                "PGBACKREST_REPO2_S3_KEY_SECRET",
+                &self.pgbackrest_repo2_s3_key_secret,
+            ),
+            ("PGBACKREST_REPO1_S3_KEY", &self.pgbackrest_repo1_s3_key),
+            ("PGBACKREST_REPO2_S3_KEY", &self.pgbackrest_repo2_s3_key),
+            ("PGBACKREST_REPO1_S3_TOKEN", &self.pgbackrest_repo1_s3_token),
+            ("PGBACKREST_REPO2_S3_TOKEN", &self.pgbackrest_repo2_s3_token),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.clone().map(|value| (k, value)))
+        .collect();
+        CHILD_ENV
+            .set(vars)
+            .map_err(|_| anyhow::anyhow!("child environment already configured"))
+    }
+
     /// Parse configuration from the process environment.
     ///
     /// Returns an error if any mandatory variable is missing or malformed.
@@ -748,38 +860,25 @@ impl Config {
             Err(_) => None,
         };
 
-        // SAFETY: Modifying process environment variables is safe here because `Config::from_env`
-        // is executed synchronously at startup before secondary threads or background tasks are spawned.
-        // Child processes (pgBackRest and PostgreSQL archive_command) inherit these secrets from environment.
-        if let Some(ref p) = pgbackrest_repo1_cipher_pass {
-            unsafe { std::env::set_var("PGBACKREST_REPO1_CIPHER_PASS", p) };
+        let pg_readiness_timeout_secs = positive("PG_READINESS_TIMEOUT_SECS", 120)?;
+        let pg_readiness_poll_interval_ms = positive("PG_READINESS_POLL_INTERVAL_MS", 2000)?;
+        positive("KEEL_RECONCILE_SECS", 900)?;
+        let recovery_timeout = Duration::from_secs(positive("PG_RECOVERY_TIMEOUT_SECS", 3600)?);
+        for (name, default) in COMMAND_TIMEOUTS {
+            positive(name, default)?;
         }
-        if let Some(ref p) = pgbackrest_repo2_cipher_pass {
-            unsafe { std::env::set_var("PGBACKREST_REPO2_CIPHER_PASS", p) };
-        }
-        if let Some(ref s) = pgbackrest_repo1_s3_key_secret {
-            unsafe { std::env::set_var("PGBACKREST_REPO1_S3_KEY_SECRET", s) };
-        }
-        if let Some(ref s) = pgbackrest_repo2_s3_key_secret {
-            unsafe { std::env::set_var("PGBACKREST_REPO2_S3_KEY_SECRET", s) };
-        }
-
-        let pg_readiness_timeout_secs = std::env::var("PG_READINESS_TIMEOUT_SECS")
-            .unwrap_or_else(|_| "120".into())
-            .parse::<u64>()
-            .context("PG_READINESS_TIMEOUT_SECS must be a positive integer")?;
-
-        let pg_readiness_poll_interval_ms = std::env::var("PG_READINESS_POLL_INTERVAL_MS")
-            .unwrap_or_else(|_| "2000".into())
-            .parse::<u64>()
-            .context("PG_READINESS_POLL_INTERVAL_MS must be a positive integer")?;
-
+        let pgbackrest_restore_target = std::env::var("PGBACKREST_RESTORE_TARGET").ok();
         let pgbackrest_restore_type = std::env::var("PGBACKREST_RESTORE_TYPE")
             .ok()
             .map(|s| s.parse::<RestoreType>())
             .transpose()?;
 
+        validate_target(
+            pgbackrest_restore_type,
+            pgbackrest_restore_target.as_deref(),
+        )?;
         Ok(Config {
+            recovery_timeout,
             pgdata,
             pgport: std::env::var("PGPORT")
                 .unwrap_or_else(|_| "5432".into())
@@ -798,7 +897,7 @@ impl Config {
             pgbackrest_repo1_retention_full,
             pgbackrest_repo1_retention_archive,
             pgbackrest_repo1_retention_diff,
-            pgbackrest_restore_target: std::env::var("PGBACKREST_RESTORE_TARGET").ok(),
+            pgbackrest_restore_target,
             pgbackrest_restore_type,
             pgbackrest_repo1_s3_bucket,
             pgbackrest_repo1_s3_endpoint,
@@ -890,6 +989,19 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    #[test]
+    fn recovery_targets_must_match_type() {
+        use RestoreType::{Immediate, Lsn, Name, Time};
+        assert!(validate_target(Some(Immediate), None).is_ok());
+        assert!(validate_target(Some(Immediate), Some("now")).is_err());
+        assert!(validate_target(Some(Time), Some("2026-02-30 12:00:00")).is_err());
+        assert!(validate_target(None, Some("2026-02-28T12:00:00Z")).is_ok());
+        assert!(validate_target(Some(Lsn), Some("0/ABC")).is_ok());
+        assert!(validate_target(Some(Lsn), Some("0/100000000")).is_err());
+        assert!(validate_target(Some(Name), Some(" ")).is_err());
+        assert!(validate_target(Some(Name), None).is_err());
+    }
 
     static TEST_ENV_MUTEX: Mutex<()> = Mutex::new(());
 

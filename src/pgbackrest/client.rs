@@ -5,6 +5,7 @@
 //! that the operator binary can be compiled once for all PostgreSQL versions.
 
 use anyhow::{bail, Context, Result};
+use std::os::unix::process::CommandExt;
 use std::time::Duration;
 use tokio::process::Command;
 use tracing::{debug, error, info, instrument};
@@ -334,6 +335,48 @@ impl PgBackRestOutput {
     }
 }
 
+async fn run_bounded(mut cmd: Command, limit: Duration) -> Result<(bool, String, String)> {
+    use nix::{
+        sys::signal::{killpg, Signal},
+        unistd::Pid,
+    };
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    cmd.as_std_mut().process_group(0);
+    let mut child = cmd
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = Pid::from_raw(child.id().context("missing child PID")? as i32);
+    let mut out = child.stdout.take().context("missing stdout")?;
+    let mut err = child.stderr.take().context("missing stderr")?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let capture = async {
+        tokio::try_join!(
+            child.wait(),
+            out.read_to_end(&mut stdout),
+            err.read_to_end(&mut stderr)
+        )
+    };
+    let status = match tokio::time::timeout(limit, capture).await {
+        Ok(result) => result?.0,
+        Err(_) => {
+            // Workers share the command's process group. Tini collects orphaned workers.
+            let _ = killpg(pid, Signal::SIGKILL);
+            child.wait().await?;
+            bail!("operation timed out after {limit:?}");
+        }
+    };
+    Ok((
+        status.success(),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
+
 /// Execute `pgbackrest` with the given arguments as the current user.
 ///
 /// pgBackRest is expected to be on `$PATH` (installed via apt in the Docker
@@ -350,20 +393,28 @@ async fn run_pgbackrest(args: &[&str]) -> Result<PgBackRestOutput> {
         Command::new("pgbackrest")
     };
 
-    let output = cmd
-        .args(args)
-        .output()
+    crate::config::configure_child(&mut cmd);
+    cmd.env_remove("PGBACKREST_STANZA").args(args);
+    let action = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .context("missing pgBackRest command")?;
+    let variable = format!(
+        "KEEL_{}_TIMEOUT_SECS",
+        action.replace('-', "_").to_ascii_uppercase()
+    );
+    let (key, default) = crate::config::COMMAND_TIMEOUTS
+        .iter()
+        .find(|(key, _)| *key == variable)
+        .context("unsupported pgBackRest operation")?;
+    let limit = Duration::from_secs(crate::config::positive(key, *default)?);
+    let (success, stdout, stderr) = run_bounded(cmd, limit)
         .await
-        .context("failed to spawn pgbackrest — is it installed and on $PATH?")?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let success = output.status.success();
+        .with_context(|| format!("pgbackrest {action}"))?;
 
     if !success {
         error!(
             args = ?args,
-            exit_code = ?output.status.code(),
             stdout = %stdout,
             stderr = %stderr,
             "pgbackrest exited with non-zero status"
@@ -382,6 +433,16 @@ async fn run_pgbackrest(args: &[&str]) -> Result<PgBackRestOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn timeout_stops_worker_with_open_pipes() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
+        let error = run_bounded(cmd, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+    }
 
     // Unit tests for the client helpers that don't require a running pgBackRest.
     // Integration tests that actually invoke the binary live in tests/.

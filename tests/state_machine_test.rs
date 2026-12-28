@@ -171,21 +171,20 @@ async fn test_detect_cluster_corrupt_pg_control_rejects_data_present() {
     let zeroed_control = vec![0u8; 8192];
     std::fs::write(pgdata.path().join("global/pg_control"), &zeroed_control).unwrap();
 
-    let outcome =
-        keel_pg::state::detect_cluster(pgdata.path(), repo.path(), "production", None, false)
-            .await
-            .unwrap();
-
     let has_controldata = std::process::Command::new("pg_controldata")
         .arg("--version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
 
-    if has_controldata {
-        assert_ne!(outcome.state, ContainerState::DataPresent);
-        assert!(outcome.restore_interrupted);
+    if !has_controldata {
+        return;
     }
+    let error =
+        keel_pg::state::detect_cluster(pgdata.path(), repo.path(), "production", None, false)
+            .await
+            .unwrap_err();
+    assert!(error.to_string().contains("SAFETY ABORT"));
 }
 
 #[tokio::test]
@@ -198,14 +197,11 @@ async fn test_detect_cluster_truncated_pg_control_rejects_data_present() {
     std::fs::create_dir_all(pgdata.path().join("global")).unwrap();
     std::fs::write(pgdata.path().join("global/pg_control"), b"short").unwrap();
 
-    let outcome =
+    let error =
         keel_pg::state::detect_cluster(pgdata.path(), repo.path(), "production", None, false)
             .await
-            .unwrap();
-
-    // Must NOT be DataPresent! Should fail safe and attempt recovery/init.
-    assert_ne!(outcome.state, ContainerState::DataPresent);
-    assert!(outcome.restore_interrupted);
+            .unwrap_err();
+    assert!(error.to_string().contains("SAFETY ABORT"));
 }
 
 #[tokio::test]
@@ -278,4 +274,17 @@ async fn test_detect_cluster_fallback_ordering_when_repo_override_set() {
         outcome.state,
         ContainerState::EmptyRepoFailed { .. }
     ));
+}
+
+#[tokio::test]
+async fn interrupted_restore_requires_an_available_backup() {
+    let data = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("backup.manifest"), "partial").unwrap();
+    let outcome =
+        keel_pg::state::detect_cluster(data.path(), repo.path(), "production", None, false)
+            .await
+            .unwrap();
+    assert!(outcome.restore_interrupted);
+    assert!(!outcome.state.can_start_postgres());
 }

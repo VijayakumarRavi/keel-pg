@@ -1285,6 +1285,7 @@ dependencies = [
  "assert_cmd",
  "axum",
  "chrono",
+ "croner",
  "mercurio",
  "nix",
  "notify",

@@ -52,7 +52,5 @@ target "image" {
     "${APP}:${split(".", tag)[0]}"
   ]
 
-  cache-from = ["type=gha,scope=keel-pg-${split(".", tag)[0]}"]
-  cache-to   = ["type=gha,mode=max,scope=keel-pg-${split(".", tag)[0]}"]
   platforms  = ["linux/amd64", "linux/arm64"]
 }

@@ -29,7 +29,9 @@
 
 **Keel-PG** brings the automated backup and restore experience of Kubernetes operators (such as the Crunchy Data PostgreSQL Operator) directly to standalone **Docker and Docker Compose** environments.
 
-Instead of brittle shell scripts or heavy multi-binary stacks, Keel-PG is powered by a high-performance, single-binary **Rust PID-1 operator**. It supervises the PostgreSQL daemon, coordinates pgBackRest operations, runs an embedded cron scheduler, delivers multi-platform notifications via **Mercurio** (Apprise-compatible), and exposes Prometheus metrics and zero-false-positive health probes—all while consuming only ~4&nbsp;MB of memory.
+Keel-PG uses a single **Rust operator**. It supervises the PostgreSQL daemon, coordinates pgBackRest operations, runs an embedded cron scheduler, delivers multi-platform notifications via **Mercurio** (Apprise-compatible), and exposes Prometheus metrics and health probes.
+
+See the [seven-phase change list, features and operations guide](docs/reliability.md) and [example Prometheus alerts](docs/alerts.yml).
 
 > [!NOTE]
 > This image is designed for single-node containerized deployments. It is 100% compatible with upstream `postgres` Docker image arguments, environment variables, and Docker secrets.
@@ -44,7 +46,7 @@ Instead of brittle shell scripts or heavy multi-binary stacks, Keel-PG is powere
 * **Embedded Rust Cron Scheduler**: Schedules full, differential, and incremental backups without external cron utilities or background Python/Go runtimes. Supports live hot-reloading of schedule files without container restart.
 * **Multi-Service Notifications via Mercurio**: Natively integrates [Mercurio](https://alphajack.github.io/mercurio/) for notifications across 150+ services (Discord, Telegram, Slack, Ntfy, Webhooks, Email/SMTP, etc.) with zero external runtime dependencies.
 * **Production Observability**: Built-in HTTP server on port `9000` exposing `/healthz` (liveness probe), `/readyz` (wire-protocol `SELECT 1;` readiness probe), and `/metrics` (Prometheus metrics for backup age, size, status, and Postgres stats).
-* **Robust Process Supervision**: Acts as PID 1, cleanly handling signal forwarding (`SIGTERM`, `SIGINT`, `SIGHUP`), child process lifecycle, and orphan reaping.
+* **Robust Process Supervision**: Tini runs as PID 1 and reaps orphaned processes. Keel forwards `SIGTERM`, `SIGINT`, and `SIGHUP` and monitors PostgreSQL.
 * **100% Upstream Compatible**: Works as a drop-in replacement for the official `postgres` Docker image. Supports all official Postgres environment variables, initialization hooks, and configuration arguments.
 
 ---
@@ -79,9 +81,9 @@ curl -sf http://127.0.0.1:9000/metrics
 
 ```mermaid
 flowchart TD
-    subgraph Container ["Docker Container (PID 1)"]
+    subgraph Container ["Docker Container (Tini as PID 1)"]
         subgraph Operator ["Rust Operator (keel)"]
-            SIG["Signal Forwarder (PID 1)"]
+            SIG["Signal Forwarder (Keel)"]
             STATE["State Machine & Auto-Restore"]
             SCHED["Embedded Cron Scheduler"]
             NOTIFY["Mercurio Notifier (150+ Services)"]
@@ -121,7 +123,9 @@ flowchart TD
     CheckRestore -- No --> CrashCorrupt[FATAL: Exit with error to prevent data overwrite]
     CheckRestore -- Yes --> StartPG[Launch PostgreSQL]
 
-    StateCheck -- "PGDATA populated" --> StartPG
+    StateCheck -- "Interrupted restore with backup.manifest" --> Restore
+    StateCheck -- "PGDATA populated and validated" --> StartPG
+    StateCheck -- "Invalid pg_control without restore marker" --> CrashCorrupt
     StartPG --> ValidateStanza[Validate & Check Stanza in Background]
 
     StateCheck -- "PGDATA empty + Repo empty" --> FreshInit[Delegate to upstream initdb & Start PG]
@@ -232,8 +236,8 @@ When using remote object storage, backups stream off-host directly to the cloud 
 
 | Variable | Default | Description |
 |---|---|---|
-| `PGBACKREST_RESTORE_TARGET` | *None* | Recovery target value: timestamp (`2026-11-12 14:30:00`), LSN (`0/16B3748`), or backup set (`20261112-120000F`). |
-| `PGBACKREST_RESTORE_TYPE` | `time` | Target type: `time` (default), `lsn`, `name`, or `immediate`. |
+| `PGBACKREST_RESTORE_TARGET` | *None* | Recovery target value: timestamp (`2026-11-12 14:30:00`), LSN (`0/16B3748`), or named PostgreSQL restore point (`before_import`). |
+| `PGBACKREST_RESTORE_TYPE` | `time` | Use `time`, `lsn` or `name` with a target. Use `immediate` alone. Leave both unset for latest recovery. |
 
 ### 6. Notifications & Alerting (Mercurio 150+)
 
@@ -250,12 +254,18 @@ When using remote object storage, backups stream off-host directly to the cloud 
 | `HTTP_LISTEN_ADDR` | `0.0.0.0:9000` | Socket address for the `/healthz`, `/readyz`, and `/metrics` server. |
 | `CRONFILE` | `/etc/pgbackrest/cronjob` | Path to crontab backup schedule file (hot-reloaded automatically). |
 | `PG_READINESS_TIMEOUT_SECS` | `120` | Max seconds to wait for PostgreSQL to answer wire probes during startup. |
+| `PG_RECOVERY_TIMEOUT_SECS` | `3600` | Recovery startup and WAL replay waits, in seconds per stage. |
+| `KEEL_RECONCILE_SECS` | `900` | Interval between repository metadata checks. See [command deadlines](docs/reliability.md#timeouts). |
 | `PG_READINESS_POLL_INTERVAL_MS` | `2000` | Polling frequency in milliseconds when testing connection during boot. |
 | `RUST_LOG` | `info` | Operator logging filter (`error`, `warn`, `info`, `debug`, `trace`). |
 
 ---
 
 ## Storage & Volumes
+
+Use Docker-managed volumes for PostgreSQL and the local backup repository on Docker Desktop for macOS. Restore tests reported checksum failures with host bind mounts. The same backups restored successfully on Linux storage.
+
+Monitor free space in `pg_wal` during archive outages. New configurations leave the WAL queue uncapped to preserve recovery continuity. For existing configurations, review `archive-push-queue-max` in `pgbackrest.conf`.
 
 | Mount Path | Volume Name | Description |
 |---|---|---|
@@ -433,6 +443,7 @@ The default schedule runs:
 * **Full Backup**: Every Sunday at 01:00 UTC
 * **Differential Backup**: Monday through Saturday at 01:00 UTC
 * **Incremental Backup**: Hourly from 02:00 to 23:00 UTC
+* **Repository verification** runs Sunday at 04:30 UTC. Existing cron files are preserved.
 
 To customize the schedule, mount a custom crontab file:
 
@@ -459,7 +470,7 @@ The operator monitors the cron file via inotify and reloads schedules dynamicall
 If your container or VM fails:
 1. Re-deploy the compose stack pointing to the same backup volume or S3 bucket.
 2. The operator recognizes that `PGDATA` is empty, validates the repository, and restores the database automatically.
-3. PostgreSQL resumes serving traffic with zero data loss.
+3. Check the last recovered transaction before reopening traffic. Transactions whose WAL never reached the surviving repository may be lost.
 
 ### Point In Time Recovery (PITR)
 To rewind the database to an exact historical timestamp:
@@ -468,10 +479,7 @@ To rewind the database to an exact historical timestamp:
    ```bash
    docker compose stop db
    ```
-2. Clear the corrupted data directory:
-   ```bash
-   docker run --rm -v keel_pgdata:/data alpine rm -rf /data/*
-   ```
+2. Preserve the original volume. In Compose, change the top-level `volumes.pgdata.name` to a **new, empty** volume name such as `keel_pitr_20261112`. Keep the repository, PostgreSQL major version, stanza and encryption key unchanged. Keep application clients disconnected.
 3. Set the recovery target environment variables in your Compose service or run one-off:
    ```yaml
    environment:
@@ -482,7 +490,7 @@ To rewind the database to an exact historical timestamp:
    ```bash
    docker compose up -d db
    ```
-   The operator performs the targeted PITR restore, starts PostgreSQL, replays WAL up to the specified target, and flips `/readyz` to `200 ready`.
+   The operator performs the targeted PITR restore, starts PostgreSQL, replays WAL up to the specified target, and flips `/readyz` to `200 ready`. Verify expected rows, remove the temporary PITR variables, and retain the new volume mapping. Never run two writable clusters against one stanza.
 
 ---
 
@@ -528,10 +536,9 @@ docker build -t keel-pg:test .
 
 ### Continuous Integration (Forgejo Actions)
 
-Pull requests and commits to `master` automatically run the [Forgejo CI workflow](.forgejo/workflows/ci.yaml) to ensure code standards and zero regressions:
-* **Formatting**: `cargo fmt --all -- --check`
-* **Linting**: `cargo clippy --workspace --all-targets -- -D warnings`
-* **Tests**: Native unit, schema, scheduler, and state machine test suite.
+Run `just test-all` for native checks, a Docker integration build, SQL and health tests, failure drills and a Garage restore. For the optimized image run `just check test release e2e test-recovery test-s3`.
+
+The [Forgejo workflow](.forgejo/workflows/ci.yaml) gates publishing on tests and scans. See [release and rollback](docs/reliability.md#release-and-rollback).
 
 ---
 

@@ -5,7 +5,7 @@ Self-contained PostgreSQL container supervisor for Docker environments that repl
 ## Language
 
 **Operator**:
-The PID-1 supervisor process responsible for managing the container lifecycle, disaster recovery decisions, scheduled tasks, and database health observability.
+The PostgreSQL supervisor process responsible for managing the container lifecycle, disaster recovery decisions, scheduled tasks, and database health observability.
 _Avoid_: Sidecar, daemon, controller, agent
 
 **Stanza**:

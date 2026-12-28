@@ -58,17 +58,8 @@ pub async fn wait_for_ready(
 /// Run `pg_isready` once.  Returns `Ok(true)` when accepting connections,
 /// `Ok(false)` when rejecting, `Err` only on subprocess spawn failure.
 pub async fn probe_once(host: &str, port: u16, user: &str) -> Result<bool> {
-    let effective_host = crate::postgres::stats::resolve_socket_or_host(host, port);
     let status = Command::new("pg_isready")
-        .args([
-            "-h",
-            &effective_host,
-            "-p",
-            &port.to_string(),
-            "-U",
-            user,
-            "-q",
-        ])
+        .args(["-h", host, "-p", &port.to_string(), "-U", user, "-q"])
         .status()
         .await
         .map_err(|e| anyhow::anyhow!("failed to run pg_isready: {}", e))?;
@@ -95,7 +86,7 @@ pub async fn query_probe(
     password: Option<&str>,
     timeout: Duration,
 ) -> Result<()> {
-    let effective_host = crate::postgres::stats::resolve_socket_or_host(host, port);
+    let effective_host = crate::postgres::stats::probe_host(host, port, password);
     tokio::time::timeout(timeout, async {
         let mut config = tokio_postgres::Config::new();
         config

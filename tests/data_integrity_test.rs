@@ -24,27 +24,52 @@ const PG_USER: &str = "postgres";
 const PG_PASSWORD: &str = "testpassword";
 const PG_DB: &str = "testdb";
 
+// Match Compose storage. Docker Desktop host bind mounts produced checksum errors during restore.
+struct Volume(String);
+
+impl Volume {
+    fn new() -> Self {
+        let output = Command::new("docker")
+            .args(["volume", "create"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Self(String::from_utf8(output.stdout).unwrap().trim().to_owned())
+    }
+}
+
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["volume", "rm", &self.0])
+            .output();
+    }
+}
+
 struct TestContainer {
     name: String,
     user: String,
-    stanza: String,
-    pgdata_dir: Option<TempDir>,
-    pgback_dir: Option<TempDir>,
+    pgdata_dir: Option<Volume>,
+    pgback_dir: Option<Volume>,
 }
 
 impl TestContainer {
-    /// Start a new container with fresh temporary directories.
+    /// Start a new container with fresh Docker volumes.
     fn start(name: &str, extra_env: &[(&str, &str)]) -> Self {
-        let pgdata_dir = TempDir::new().expect("pgdata tmpdir");
-        let pgback_dir = TempDir::new().expect("pgback tmpdir");
+        let pgdata_dir = Volume::new();
+        let pgback_dir = Volume::new();
         Self::start_with_dirs(name, pgdata_dir, pgback_dir, extra_env)
     }
 
-    /// Start a container reusing existing temporary directories.
+    /// Start a container reusing existing Docker volumes.
     fn start_with_dirs(
         name: &str,
-        pgdata_dir: TempDir,
-        pgback_dir: TempDir,
+        pgdata_dir: Volume,
+        pgback_dir: Volume,
         extra_env: &[(&str, &str)],
     ) -> Self {
         Self::start_full(name, pgdata_dir, pgback_dir, extra_env, &[], &[])
@@ -57,8 +82,8 @@ impl TestContainer {
         docker_args: &[&str],
         cmd_args: &[&str],
     ) -> Self {
-        let pgdata_dir = TempDir::new().expect("pgdata tmpdir");
-        let pgback_dir = TempDir::new().expect("pgback tmpdir");
+        let pgdata_dir = Volume::new();
+        let pgback_dir = Volume::new();
         Self::start_full(
             name,
             pgdata_dir,
@@ -72,8 +97,8 @@ impl TestContainer {
     /// Start a container with full control over directories, environment, flags, and command.
     fn start_full(
         name: &str,
-        pgdata_dir: TempDir,
-        pgback_dir: TempDir,
+        pgdata_dir: Volume,
+        pgback_dir: Volume,
         extra_env: &[(&str, &str)],
         docker_args: &[&str],
         cmd_args: &[&str],
@@ -84,20 +109,6 @@ impl TestContainer {
             .map(|(_, v)| *v)
             .unwrap_or(PG_USER)
             .to_string();
-
-        let stanza = extra_env
-            .iter()
-            .find(|(k, _)| *k == "PGBACKREST_STANZA")
-            .map(|(_, v)| *v)
-            .unwrap_or("production")
-            .to_string();
-
-        for dir in [pgdata_dir.path(), pgback_dir.path()] {
-            Command::new("chmod")
-                .args(["777", dir.to_str().unwrap()])
-                .status()
-                .ok();
-        }
 
         // Clean up any stale container with the same name
         Command::new("docker")
@@ -119,9 +130,9 @@ impl TestContainer {
         ]);
         cmd.args([
             "-v",
-            &format!("{}:/var/lib/postgresql/data", pgdata_dir.path().display()),
+            &format!("{}:/var/lib/postgresql/data", pgdata_dir.0),
             "-v",
-            &format!("{}:/var/lib/pgbackrest", pgback_dir.path().display()),
+            &format!("{}:/var/lib/pgbackrest", pgback_dir.0),
         ]);
 
         for (k, v) in extra_env {
@@ -148,7 +159,6 @@ impl TestContainer {
         let tc = TestContainer {
             name: name.to_string(),
             user,
-            stanza,
             pgdata_dir: Some(pgdata_dir),
             pgback_dir: Some(pgback_dir),
         };
@@ -157,17 +167,13 @@ impl TestContainer {
         tc
     }
 
-    /// Stop container and take ownership of the TempDirs without dropping them.
-    fn take_dirs(&mut self) -> (TempDir, TempDir) {
+    /// Stop container and take ownership of the volumes without dropping them.
+    fn take_dirs(&mut self) -> (Volume, Volume) {
         self.stop();
         (
             self.pgdata_dir.take().expect("pgdata_dir present"),
             self.pgback_dir.take().expect("pgback_dir present"),
         )
-    }
-
-    fn pgback_path(&self) -> &std::path::Path {
-        self.pgback_dir.as_ref().expect("pgback_dir").path()
     }
 
     /// Execute a command inside the container.
@@ -223,88 +229,39 @@ impl TestContainer {
     fn wait_for_ready(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
 
-        // 1. Wait until postgres is accepting connections
-        loop {
-            let out = Command::new("docker")
-                .args([
-                    "exec",
-                    &self.name,
-                    "pg_isready",
-                    "-U",
-                    &self.user,
-                    "-h",
-                    "127.0.0.1",
-                    "-q",
-                ])
-                .output();
-
-            if let Ok(o) = out {
-                if o.status.success() {
-                    break;
-                }
+        while Instant::now() < deadline {
+            if self
+                .exec(&["curl", "-sf", "http://127.0.0.1:9000/readyz"])
+                .status
+                .success()
+            {
+                return;
             }
-
-            assert!(
-                Instant::now() < deadline,
-                "PostgreSQL did not become ready within {:?}",
-                timeout
-            );
-
-            std::thread::sleep(Duration::from_secs(2));
-        }
-
-        // 2. Wait until stanza is initialized and no backup lock is held
-        loop {
-            let out = Command::new("docker")
-                .args([
-                    "exec",
-                    "-u",
-                    "postgres",
-                    &self.name,
-                    "pgbackrest",
-                    &format!("--stanza={}", self.stanza),
-                    "info",
-                    "--output=json",
-                ])
-                .output();
-
-            if let Ok(o) = out {
-                if o.status.success() {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) {
-                        if let Some(arr) = val.as_array() {
-                            if let Some(st) = arr.first() {
-                                let code = st["status"]["code"].as_i64().unwrap_or(-1);
-                                let has_backup = st["backup"]
-                                    .as_array()
-                                    .map(|b| !b.is_empty())
-                                    .unwrap_or(false);
-                                let lock_held = st["status"]["lock"]["backup"]["held"]
-                                    .as_bool()
-                                    .unwrap_or(false);
-                                if code == 0 && has_backup && !lock_held {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
+            let status = Command::new("docker")
+                .args(["inspect", "-f", "{{.State.Running}}", &self.name])
+                .output()
+                .unwrap();
+            if status.stdout.starts_with(b"false") {
+                break;
             }
-
-            assert!(
-                Instant::now() < deadline,
-                "Initial pgBackRest setup did not complete within {:?}",
-                timeout
-            );
-
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(1));
         }
+        let logs = Command::new("docker")
+            .args(["logs", "--tail", "30", &self.name])
+            .output()
+            .unwrap();
+        panic!(
+            "{} failed readiness: {}{}",
+            self.name,
+            String::from_utf8_lossy(&logs.stdout),
+            String::from_utf8_lossy(&logs.stderr)
+        );
     }
 
     /// Stop and remove the container.
     fn stop(&self) {
         Command::new("docker")
-            .args(["rm", "-f", &self.name])
+            .args(["rm", "-f", "-v", &self.name])
             .output()
             .ok();
     }
@@ -336,6 +293,10 @@ fn skip_if_no_docker() -> bool {
         .unwrap_or(false);
 
     if !avail {
+        assert!(
+            std::env::var_os("KEEL_REQUIRE_CONTAINER_TESTS").is_none(),
+            "required container runtime or image unavailable"
+        );
         eprintln!("SKIP: Docker not available");
     }
     !avail
@@ -351,6 +312,10 @@ fn skip_if_no_image() -> bool {
         .unwrap_or(false);
 
     if !avail {
+        assert!(
+            std::env::var_os("KEEL_REQUIRE_CONTAINER_TESTS").is_none(),
+            "required container runtime or image unavailable"
+        );
         eprintln!(
             "SKIP: image '{}' not found — run: docker build -t {} .",
             IMAGE, IMAGE
@@ -379,26 +344,27 @@ fn test_full_backup_restore_preserves_data() {
     // Trigger a full backup (stanza should already exist from initial startup).
     ct.pgbackrest_ok(&["--stanza=production", "--type=full", "backup"]);
 
-    // Insert more data AFTER the backup (should NOT appear after restore).
+    ct.psql_query("INSERT INTO restore_check (val) VALUES ('before_target');");
+    ct.psql_query("SELECT pg_create_restore_point('keel_checkpoint');");
     ct.psql_query("INSERT INTO restore_check (val) VALUES ('after_backup');");
 
-    // Stop container and take directories
-    let (pgdata_dir, pgback_dir) = ct.take_dirs();
-
-    // Clear pgdata by removing its contents.
-    for entry in std::fs::read_dir(pgdata_dir.path()).unwrap() {
-        let e = entry.unwrap();
-        if e.file_type().unwrap().is_dir() {
-            std::fs::remove_dir_all(e.path()).ok();
-        } else {
-            std::fs::remove_file(e.path()).ok();
-        }
-    }
-
-    // Start a fresh container with the SAME volumes — should auto-restore.
-    let ct2 = TestContainer::start_with_dirs("apgb-full-restore-2", pgdata_dir, pgback_dir, &[]);
+    ct.pgbackrest_ok(&["--stanza=production", "check"]);
+    let (_original_data, pgback_dir) = ct.take_dirs();
+    // Simulate replacing a failed volume with a completely fresh filesystem.
+    let pgdata_dir = Volume::new();
+    let ct2 = TestContainer::start_with_dirs(
+        "apgb-full-restore-2",
+        pgdata_dir,
+        pgback_dir,
+        &[
+            ("PGBACKREST_RESTORE_TYPE", "name"),
+            ("PGBACKREST_RESTORE_TARGET", "keel_checkpoint"),
+        ],
+    );
 
     let result = ct2.psql_query("SELECT val FROM restore_check ORDER BY id;");
+    assert!(result.contains("before_target"), "{result}");
+    assert!(!result.contains("after_backup"), "{result}");
     assert!(
         result.contains("before_backup"),
         "restored data must include row inserted before backup: {}",
@@ -432,17 +398,9 @@ fn test_incremental_backup_chain_restores_all_data() {
     ct.pgbackrest_ok(&["--stanza=production", "--type=incr", "backup"]);
 
     // Stop, wipe pgdata, restart.
-    let (pgdata_dir, pgback_dir) = ct.take_dirs();
-    for entry in std::fs::read_dir(pgdata_dir.path()).unwrap() {
-        let e = entry.unwrap();
-        if e.file_type().unwrap().is_dir() {
-            std::fs::remove_dir_all(e.path()).ok();
-        } else {
-            std::fs::remove_file(e.path()).ok();
-        }
-    }
-
-    // New container with same volumes.
+    let (_original_data, pgback_dir) = ct.take_dirs();
+    // Simulate replacing a failed volume with a completely fresh filesystem.
+    let pgdata_dir = Volume::new();
     let ct2 = TestContainer::start_with_dirs("apgb-incr-chain-2", pgdata_dir, pgback_dir, &[]);
     let result = ct2.psql_query("SELECT stage FROM chain_test ORDER BY id;");
 
@@ -567,7 +525,7 @@ fn test_wrong_stanza_causes_container_exit() {
             "-v",
             &format!("{}:/var/lib/postgresql/data", fresh_pgdata.path().display()),
             "-v",
-            &format!("{}:/var/lib/pgbackrest", ct1.pgback_path().display()),
+            &format!("{}:/var/lib/pgbackrest", ct1.pgback_dir.as_ref().unwrap().0),
             IMAGE,
         ])
         .output()
@@ -662,12 +620,24 @@ fn test_restart_non_empty_pgdata_preserves_post_backup_data() {
     // Insert record AFTER the backup has completed:
     ct.psql_query("INSERT INTO reboot_test VALUES (2, 'after_backup');");
 
-    // Stop container and take ownership of directories WITHOUT clearing PGDATA
+    let hba = "local all all peer\nhost all all 127.0.0.1/32 scram-sha-256\n";
+    assert!(ct
+        .exec(&[
+            "sh",
+            "-ec",
+            r#"printf '%s' "$1" > "$PGDATA/pg_hba.conf""#,
+            "sh",
+            hba
+        ])
+        .status
+        .success());
     let (pgdata_dir, pgback_dir) = ct.take_dirs();
-
-    // Start a new container with the SAME non-empty volumes (no data wipe):
     let ct2 = TestContainer::start_with_dirs("apgb-reboot-check-2", pgdata_dir, pgback_dir, &[]);
-
+    assert_eq!(
+        ct2.exec(&["cat", "/var/lib/postgresql/data/pg_hba.conf"])
+            .stdout,
+        hba.as_bytes()
+    );
     // Both rows must be present; if it had restored, row 2 would have been lost!
     let rows = ct2.psql_query("SELECT count(*) FROM reboot_test;");
     assert!(
@@ -702,7 +672,8 @@ fn test_graceful_sigterm_shutdown() {
         return;
     }
 
-    let ct = TestContainer::start("apgb-sigterm-check", &[]);
+    let ct =
+        TestContainer::start_with_args("apgb-sigterm-check", &[], &["--stop-signal=SIGTERM"], &[]);
     ct.psql_query("CREATE TABLE sigterm_test (id INT);");
 
     // Standard docker stop sends SIGTERM to PID 1 with a timeout
@@ -885,10 +856,9 @@ fn test_corrupt_repo_safety_abort() {
 
 /// Verify Scenario: Non-empty PGDATA with an EMPTY Backup Repo.
 /// (e.g., migrating an existing PostgreSQL cluster to keel-pg).
-/// Must NOT re-initialize or wipe PGDATA; must automatically create stanza
-/// and take an initial full backup of the existing cluster.
+/// Existing data must remain available while the operator verifies the repository.
 #[test]
-fn test_non_empty_pgdata_with_empty_repo_initializes_backup_repo() {
+fn test_existing_cluster_preserves_data_and_allows_explicit_repo_setup() {
     if skip_if_no_docker() || skip_if_no_image() {
         return;
     }
@@ -900,11 +870,7 @@ fn test_non_empty_pgdata_with_empty_repo_initializes_backup_repo() {
     let (pgdata_dir, _old_pgback_dir) = ct1.take_dirs();
 
     // Step 2: Create a completely FRESH, EMPTY backup directory
-    let fresh_empty_repo = TempDir::new().unwrap();
-    Command::new("chmod")
-        .args(["777", fresh_empty_repo.path().to_str().unwrap()])
-        .status()
-        .ok();
+    let fresh_empty_repo = Volume::new();
 
     // Step 3: Start container with existing PGDATA and EMPTY backup repo
     let ct2 = TestContainer::start_with_dirs(
@@ -922,10 +888,21 @@ fn test_non_empty_pgdata_with_empty_repo_initializes_backup_repo() {
         res
     );
 
-    // Verify pgbackrest check passes
+    // Existing clusters require explicit authorization to initialize a new repository.
+    assert!(ct2
+        .exec(&[
+            "test",
+            "!",
+            "-e",
+            "/var/lib/pgbackrest/backup/production/backup.info"
+        ])
+        .status
+        .success());
+    ct2.pgbackrest_ok(&["--stanza=production", "stanza-create"]);
+    ct2.pgbackrest_ok(&["--stanza=production", "--type=full", "backup"]);
     ct2.pgbackrest_ok(&["--stanza=production", "check"]);
 
-    // Verify that an initial backup was automatically taken in the fresh repo
+    // Verify that an initial backup was taken in the fresh repo
     let out = ct2.pgbackrest(&["--stanza=production", "info", "--output=json"]);
     assert!(out.status.success());
     let json_str = String::from_utf8_lossy(&out.stdout);

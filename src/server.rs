@@ -109,6 +109,7 @@ impl TelemetryCache {
         }
 
         if let Ok(mut records) = self.records.write() {
+            records.retain(|(_, id), _| *id != repo);
             for (type_str, record) in updates {
                 records.insert((type_str, repo), record);
             }
@@ -176,6 +177,19 @@ impl TelemetryCache {
 /// Metrics collected by the operator and updated from the scheduler / stats tasks.
 #[derive(Clone)]
 pub struct Metrics {
+    pub backup_skipped_total: IntCounterVec,
+    pub job_delayed_total: IntCounterVec,
+    pub backup_in_progress: IntGaugeVec,
+    pub backup_last_success_timestamp_seconds: IntGaugeVec,
+    pub backup_consecutive_failures: IntGaugeVec,
+    pub verify_last_success_timestamp_seconds: IntGaugeVec,
+    pub repo_available: IntGaugeVec,
+    pub wal_pending_bytes: IntGauge,
+    pub wal_oldest_pending_seconds: IntGauge,
+    pub disk_available_bytes: IntGauge,
+    pub restore_in_progress: IntGauge,
+    pub scheduler_last_run_timestamp_seconds: IntGauge,
+    pub config_reload_success: IntGauge,
     /// Seconds since the last successful backup completed (labels: ["type", "repo"]).
     pub last_backup_age_secs: GaugeVec,
     /// Duration of the last successful backup in seconds (labels: ["type", "repo"]).
@@ -194,13 +208,97 @@ pub struct Metrics {
     pub backup_runs_total: IntCounterVec,
     /// Whether PostgreSQL is currently in recovery/standby mode (1) or primary mode (0).
     pub postgres_is_in_recovery: IntGauge,
+    pub replay_lsn_bytes: IntGauge,
     /// Current number of active client connections to PostgreSQL.
     pub postgres_active_connections: IntGauge,
 }
 
 impl Metrics {
+    pub fn sample_storage(&self, pgdata: &std::path::Path) -> anyhow::Result<()> {
+        let wal = pgdata.join("pg_wal");
+        let stat = nix::sys::statvfs::statvfs(&wal)?;
+        self.disk_available_bytes
+            .set((stat.blocks_available() as u64 * stat.fragment_size() as u64) as i64);
+        let mut pending = 0;
+        let mut oldest = 0;
+        for entry in std::fs::read_dir(wal.join("archive_status"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "ready") {
+                let Some(name) = path.file_stem() else {
+                    continue;
+                };
+                if let (Ok(marker), Ok(segment)) = (path.metadata(), wal.join(name).metadata()) {
+                    pending += segment.len();
+                    oldest = oldest.max(marker.modified()?.elapsed().unwrap_or_default().as_secs());
+                }
+            }
+        }
+        self.wal_pending_bytes.set(pending as i64);
+        self.wal_oldest_pending_seconds.set(oldest as i64);
+        Ok(())
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
+            backup_skipped_total: register_int_counter_vec!(
+                "keel_backup_skipped_total",
+                "Job queue deadlines exceeded",
+                &["repo", "action"]
+            )?,
+            job_delayed_total: register_int_counter_vec!(
+                "keel_job_delayed_total",
+                "Jobs queued behind another operation",
+                &["repo", "action"]
+            )?,
+            backup_in_progress: register_int_gauge_vec!(
+                "keel_backup_in_progress",
+                "Backup currently executing",
+                &["repo"]
+            )?,
+            backup_last_success_timestamp_seconds: register_int_gauge_vec!(
+                "keel_backup_last_success_timestamp_seconds",
+                "Latest successful backup across all types",
+                &["repo"]
+            )?,
+            backup_consecutive_failures: register_int_gauge_vec!(
+                "keel_backup_consecutive_failures",
+                "Consecutive failed backup attempts",
+                &["repo"]
+            )?,
+            verify_last_success_timestamp_seconds: register_int_gauge_vec!(
+                "keel_verify_last_success_timestamp_seconds",
+                "Latest successful verification since startup",
+                &["repo"]
+            )?,
+            repo_available: register_int_gauge_vec!(
+                "keel_repo_available",
+                "Repository info returned a usable stanza",
+                &["repo"]
+            )?,
+            wal_pending_bytes: register_int_gauge!(
+                "keel_wal_pending_bytes",
+                "Total WAL waiting to archive"
+            )?,
+            wal_oldest_pending_seconds: register_int_gauge!(
+                "keel_wal_oldest_pending_seconds",
+                "Age of oldest WAL ready marker"
+            )?,
+            disk_available_bytes: register_int_gauge!(
+                "keel_disk_available_bytes",
+                "Available bytes on WAL filesystem"
+            )?,
+            restore_in_progress: register_int_gauge!(
+                "keel_restore_in_progress",
+                "Restore or recovery underway"
+            )?,
+            scheduler_last_run_timestamp_seconds: register_int_gauge!(
+                "keel_scheduler_last_run_timestamp_seconds",
+                "Last scheduled trigger"
+            )?,
+            config_reload_success: register_int_gauge!(
+                "keel_config_reload_success",
+                "Last cron configuration applied successfully"
+            )?,
             last_backup_age_secs: register_gauge_vec!(
                 "pgbackrest_last_backup_age_seconds",
                 "Seconds since the last successful backup completed",
@@ -240,6 +338,10 @@ impl Metrics {
                 "pgbackrest_backup_runs_total",
                 "Total number of backup runs",
                 &["type", "result"]
+            )?,
+            replay_lsn_bytes: register_int_gauge!(
+                "keel_replay_lsn_bytes",
+                "Last replayed WAL position in bytes"
             )?,
             postgres_is_in_recovery: register_int_gauge!(
                 "postgres_is_in_recovery",

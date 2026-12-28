@@ -31,6 +31,7 @@ pub struct PostgresEngineStats {
     pub archiver: ArchiverStats,
     pub is_in_recovery: bool,
     pub active_connections: i64,
+    pub replay_lsn_bytes: i64,
 }
 
 /// Consolidated telemetry probe: executes a single lightweight query over a short-lived connection
@@ -60,7 +61,8 @@ pub async fn collect_engine_stats(
                    a.last_failed_time::text AS last_failed_time, \
                    a.last_archived_time::text AS last_archive_time, \
                    pg_is_in_recovery() AS is_in_recovery, \
-                   (SELECT count(*)::bigint FROM pg_stat_activity WHERE state IS NOT NULL) AS active_conns \
+                   (SELECT count(*)::bigint FROM pg_stat_activity WHERE state IS NOT NULL) AS active_conns, \
+                   coalesce(pg_last_wal_replay_lsn() - '0/0'::pg_lsn, 0)::bigint \
                  FROM (SELECT 1) dummy \
                  LEFT JOIN pg_stat_archiver a ON true",
                 &[],
@@ -77,6 +79,7 @@ pub async fn collect_engine_stats(
             },
             is_in_recovery: row.get::<_, bool>(4),
             active_connections: row.get::<_, i64>(5),
+            replay_lsn_bytes: row.get(6),
         })
     })
     .await
@@ -153,6 +156,15 @@ pub fn resolve_socket_or_host(host: &str, port: u16) -> String {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Root cannot use peer authentication as the PostgreSQL role.
+pub(super) fn probe_host(host: &str, port: u16, password: Option<&str>) -> String {
+    if password.is_some() {
+        host.to_owned()
+    } else {
+        resolve_socket_or_host(host, port)
+    }
+}
+
 async fn connect(
     host: &str,
     port: u16,
@@ -160,7 +172,7 @@ async fn connect(
     database: &str,
     password: Option<&str>,
 ) -> Result<Client> {
-    let effective_host = resolve_socket_or_host(host, port);
+    let effective_host = probe_host(host, port, password);
     let mut config = tokio_postgres::Config::new();
     config
         .host(&effective_host)

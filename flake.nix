@@ -39,7 +39,7 @@
           doCheck = false;
 
           meta = with pkgs.lib; {
-            description = "Rust PID-1 operator for Keel-PG — automated PostgreSQL backup, restore, and lifecycle management for Docker";
+            description = "Rust operator for Keel-PG — automated PostgreSQL backup, restore, and lifecycle management for Docker";
             homepage = "https://git.vjlab.dev/vijay/keel-pg";
             license = licenses.mit;
             mainProgram = "keel";
@@ -63,6 +63,8 @@
         default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [
             # Rust toolchain
+            just
+            python3
             cargo
             rustc
             rustfmt

@@ -329,29 +329,28 @@ async fn notify(urls: &str, title: &str, body: &str, kind: NotifyType, retries: 
         let mut m = AsyncMercurio::new();
         for target in &targets {
             m.add(target)
-                .with_context(|| format!("failed to register notification URL '{}'", target))?;
+                .context("failed to register notification URL")?;
         }
 
         let msg = Message::new(body).title(title).kind(kind);
-        let report = m.notify(&msg).await;
-        m.close().await;
-
-        if report.is_success() {
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let report = m.notify(&msg).await;
+            m.close().await;
+            report.is_success()
+        })
+        .await;
+        if matches!(delivered, Ok(true)) {
             info!(
                 targets = targets.len(),
                 attempt, "notifications delivered successfully"
             );
             return Ok(());
         }
-
-        for (entry, outcome) in report.failures() {
-            warn!(
-                target = %entry.label,
-                attempt,
-                error = ?outcome.result,
-                "notification delivery attempt failed"
-            );
-        }
+        warn!(
+            attempt,
+            timeout = delivered.is_err(),
+            "notification delivery attempt failed"
+        );
         last_err = anyhow::anyhow!(
             "one or more notification targets failed on attempt {}/{}",
             attempt,

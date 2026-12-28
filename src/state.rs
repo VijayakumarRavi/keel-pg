@@ -79,11 +79,11 @@ pub struct DetectionOutcome {
     pub state: ContainerState,
     /// Repository index selected for restore (e.g. `Some(1)` or `Some(2)`), if applicable.
     pub target_repo: Option<u8>,
-    /// Whether an interrupted restore was detected via sentinel or missing `pg_control`.
+    /// Whether an interrupted restore was detected via a restore marker, independent of `pg_control`.
     pub restore_interrupted: bool,
 }
 
-/// Primary sentinel file marking an active or interrupted restore operation.
+/// Legacy sentinel file marking an active or interrupted restore operation.
 pub const RESTORE_SENTINEL_NAME: &str = ".keel_restore_in_progress";
 
 /// Determine the current [`ContainerState`] by inspecting the filesystem and
@@ -110,32 +110,20 @@ pub async fn detect_cluster(
     restore_repo_override: Option<u8>,
     repo2_enabled: bool,
 ) -> Result<DetectionOutcome> {
-    let sentinel = pgdata.join(RESTORE_SENTINEL_NAME);
-    let non_empty = is_non_empty(pgdata)?;
+    let restore_interrupted = pgdata.join("backup.manifest").try_exists()?
+        || pgdata.join(RESTORE_SENTINEL_NAME).try_exists()?;
 
-    let mut restore_interrupted = false;
-
-    if sentinel.exists() {
-        warn!(
-            path = %sentinel.display(),
-            "interrupted restore detected via sentinel — will repair using pgbackrest restore --delta"
-        );
-        restore_interrupted = true;
-    } else if non_empty {
-        if verify_pg_control(pgdata).await {
-            info!(path = %pgdata.display(), "PGDATA is healthy and non-empty — passing through");
-            return Ok(DetectionOutcome {
-                state: ContainerState::DataPresent,
-                target_repo: None,
-                restore_interrupted: false,
-            });
-        } else {
-            warn!(
-                path = %pgdata.display(),
-                "PGDATA is non-empty but global/pg_control is missing or corrupt — rejecting DataPresent pass-through, will attempt delta restore"
-            );
-            restore_interrupted = true;
+    if restore_interrupted {
+        warn!(path = %pgdata.display(), "interrupted restore detected");
+    } else if is_non_empty(pgdata)? {
+        if !verify_pg_control(pgdata).await {
+            bail!("SAFETY ABORT: existing PGDATA failed pg_control validation without a restore marker");
         }
+        return Ok(DetectionOutcome {
+            state: ContainerState::DataPresent,
+            target_repo: None,
+            restore_interrupted: false,
+        });
     }
 
     info!(

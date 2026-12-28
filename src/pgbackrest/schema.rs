@@ -156,6 +156,7 @@ pub struct RepoSize {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DbInfo {
     pub id: u32,
+    #[serde(rename = "system-id", alias = "system_id")]
     pub system_id: Option<u64>,
     pub version: Option<String>,
 }

@@ -1,25 +1,14 @@
 //! Child-process supervisor.
 //!
-//! The operator acts as PID 1.  Its responsibilities here are:
-//!
-//! 1. **Signal forwarding** — SIGTERM / SIGINT / SIGHUP from the container
-//!    runtime must reach the PostgreSQL child so it can shut down gracefully.
-//! 2. **Zombie reaping** — As PID 1 we inherit all orphaned children.  We
-//!    periodically reap them with `waitpid(WNOHANG)`.
-//! 3. **Abnormal exit detection** — If PostgreSQL exits unexpectedly (not
-//!    because WE sent a signal), we exit with its code so the container
-//!    restarts.
+//! Tini reaps orphans. Tokio owns each direct child and its exit status.
 
 use anyhow::Result;
 use nix::sys::signal::{kill, Signal};
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 /// Handle to a running PostgreSQL child process.
 pub struct PostgresHandle {
@@ -36,6 +25,7 @@ pub struct PostgresHandle {
 /// Returns an error if the subprocess cannot be spawned or lacks a valid PID.
 pub async fn spawn_postgres(args: &[String]) -> Result<PostgresHandle> {
     let mut cmd = Command::new("/usr/local/bin/docker-entrypoint.sh");
+    crate::config::configure_child(&mut cmd);
     cmd.args(args);
 
     // Postgres should not inherit our signal handlers.
@@ -55,7 +45,7 @@ pub async fn spawn_postgres(args: &[String]) -> Result<PostgresHandle> {
 }
 
 /// For non-postgres commands (`psql`, `pg_dump`, etc.) we do a pure `execv`
-/// replacement so the upstream `docker-entrypoint.sh` takes over as PID 1.
+/// replacement so the upstream `docker-entrypoint.sh` takes over.
 ///
 /// This function does **not** return on success.
 ///
@@ -82,7 +72,6 @@ pub fn exec_passthrough(args: &[String]) -> Result<std::convert::Infallible> {
 /// Drive the PostgreSQL supervisor loop.
 ///
 /// - Forwards SIGTERM / SIGINT / SIGHUP to the postgres child.
-/// - Reaps zombies.
 /// - Returns when PostgreSQL exits, with the exit code.
 ///
 /// `shutdown_tx` is a channel that callers can use to trigger a graceful
@@ -100,8 +89,6 @@ pub async fn supervise(
     let mut sig_hup = signal(SignalKind::hangup())?;
 
     let pg_pid = handle.pid;
-    let shutdown_requested = Arc::new(AtomicBool::new(false));
-    let pg_reaped_code = Arc::new(AtomicI32::new(-1));
     let mut shutdown_start: Option<tokio::time::Instant> = None;
     let mut escalated_to_fast = false;
     let mut escalated_to_immediate = false;
@@ -113,17 +100,12 @@ pub async fn supervise(
                 let code = match status {
                     Ok(s) => s.code().unwrap_or(1),
                     Err(e) => {
-                        let reaped = pg_reaped_code.load(Ordering::SeqCst);
-                        if reaped != -1 {
-                            reaped
-                        } else {
-                            error!(error = %e, "wait() on PostgreSQL child failed");
-                            1
-                        }
+                        error!(error = %e, "wait() on PostgreSQL child failed");
+                        1
                     }
                 };
 
-                if shutdown_requested.load(Ordering::SeqCst) {
+                if shutdown_start.is_some() {
                     info!(code, "PostgreSQL exited cleanly after shutdown signal");
                 } else if code == 0 {
                     info!(code, "PostgreSQL exited cleanly with code 0");
@@ -137,7 +119,6 @@ pub async fn supervise(
             // ── SIGTERM ───────────────────────────────────────────────────────
             _ = sig_term.recv() => {
                 info!("received SIGTERM — forwarding to PostgreSQL");
-                shutdown_requested.store(true, Ordering::SeqCst);
                 if shutdown_start.is_none() {
                     shutdown_start = Some(tokio::time::Instant::now());
                 }
@@ -147,7 +128,6 @@ pub async fn supervise(
             // ── SIGINT ────────────────────────────────────────────────────────
             _ = sig_int.recv() => {
                 info!("received SIGINT — forwarding to PostgreSQL (fast shutdown)");
-                shutdown_requested.store(true, Ordering::SeqCst);
                 if shutdown_start.is_none() {
                     shutdown_start = Some(tokio::time::Instant::now());
                 }
@@ -161,10 +141,8 @@ pub async fn supervise(
                 forward_signal(pg_pid, Signal::SIGHUP);
             }
 
-            // ── Periodic supervisor tick: zombie reaping & shutdown escalation ───
+            // ── Periodic supervisor tick: shutdown escalation ───
             _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
-                reap_zombies(pg_pid, &pg_reaped_code);
-
                 if let Some(start) = shutdown_start {
                     let elapsed = start.elapsed();
                     if elapsed >= std::time::Duration::from_secs(25) && !escalated_to_fast {
@@ -193,35 +171,5 @@ pub async fn supervise(
 fn forward_signal(pid: Pid, sig: Signal) {
     if let Err(e) = kill(pid, sig) {
         warn!(pid = pid.as_raw(), signal = ?sig, error = %e, "failed to forward signal to child");
-    }
-}
-
-/// Reap any zombie children without blocking.
-fn reap_zombies(pg_pid: Pid, pg_reaped_code: &AtomicI32) {
-    loop {
-        match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::Exited(pid, code)) => {
-                if pid == pg_pid {
-                    info!(
-                        pid = pid.as_raw(),
-                        code, "PostgreSQL process reaped by zombie reaper"
-                    );
-                    pg_reaped_code.store(code, Ordering::SeqCst);
-                } else {
-                    debug!(pid = pid.as_raw(), code, "reaped zombie child");
-                }
-            }
-            Ok(WaitStatus::Signaled(pid, sig, _)) => {
-                if pid == pg_pid {
-                    let code = 128 + (sig as i32);
-                    warn!(pid = pid.as_raw(), signal = ?sig, code, "PostgreSQL terminated by signal");
-                    pg_reaped_code.store(code, Ordering::SeqCst);
-                } else {
-                    debug!(pid = pid.as_raw(), signal = ?sig, "reaped signalled zombie");
-                }
-            }
-            Ok(WaitStatus::StillAlive) | Err(_) => break,
-            Ok(_) => continue,
-        }
     }
 }

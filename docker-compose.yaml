@@ -8,13 +8,13 @@
 
 services:
   db:
-    image: git.vjlab.dev/vijay/keel-pg:18.6
+    image: git.vjlab.dev/vijay/keel-pg:18.7
     # Uncomment to build locally from the repository source:
     # build:
     #   context: .
     #   dockerfile: Dockerfile
     #   args:
-    #     POSTGRES_TAG: "18.6"
+    #     POSTGRES_TAG: "18.7"
     container_name: keel-pg-db
     restart: unless-stopped
 

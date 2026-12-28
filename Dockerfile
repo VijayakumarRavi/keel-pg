@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG POSTGRES_TAG="18.6"
+ARG POSTGRES_TAG="18.7"
 
 # ─── Rust builder (statically linked via musl) ──────────────────────────────
 FROM rust:alpine AS builder

@@ -358,7 +358,7 @@ Save as [`docker-compose.yaml`](docker-compose.yaml):
 ```yaml
 services:
   db:
-    image: git.vjlab.dev/vijay/keel-pg:18.6
+    image: git.vjlab.dev/vijay/keel-pg:18.7
     container_name: production_db
     restart: unless-stopped
     stop_signal: SIGTERM
@@ -400,7 +400,7 @@ Backups stream directly to AWS S3, Cloudflare R2, MinIO, or Wasabi without consu
 ```yaml
 services:
   db:
-    image: git.vjlab.dev/vijay/keel-pg:18.6
+    image: git.vjlab.dev/vijay/keel-pg:18.7
     container_name: production_db
     restart: unless-stopped
     stop_signal: SIGTERM

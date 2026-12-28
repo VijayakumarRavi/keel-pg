@@ -10,15 +10,15 @@ function "pg_tags" {
   params = []
   result = [
     # renovate: datasource=docker depName=postgres
-    "18.6",
+    "18.7",
     # renovate: datasource=docker depName=postgres
-    "17.11",
+    "17.12",
     # renovate: datasource=docker depName=postgres
-    "16.15",
+    "16.16",
     # renovate: datasource=docker depName=postgres
-    "15.19",
+    "15.20",
     # renovate: datasource=docker depName=postgres
-    "14.24"
+    "14.25"
   ]
 }
 

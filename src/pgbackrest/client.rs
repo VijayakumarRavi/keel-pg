@@ -386,8 +386,14 @@ async fn run_pgbackrest(args: &[&str]) -> Result<PgBackRestOutput> {
 
     let is_root = nix::unistd::Uid::current().is_root();
     let mut cmd = if is_root {
-        let mut c = Command::new("gosu");
-        c.arg("postgres").arg("pgbackrest");
+        let mut c = Command::new("setpriv");
+        c.args([
+            "--reuid=postgres",
+            "--regid=postgres",
+            "--init-groups",
+            "--",
+            "pgbackrest",
+        ]);
         c
     } else {
         Command::new("pgbackrest")

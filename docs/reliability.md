@@ -64,7 +64,7 @@ Both workflows run checks for pull requests to master, matching pushes, manual r
 | [GitHub](../.github/workflows/ci.yaml) | ghcr.io/owner/repository | Built-in GITHUB_TOKEN with packages write permission only in the publish job. Grant the repository access to existing packages. |
 | [Forgejo](../.forgejo/workflows/ci.yaml) | ACTIONS_REGISTRY/owner/repository | Set the ACTIONS_REGISTRY variable to a registry host without a URL scheme or path. Set ACTIONS_TOKEN to a package write token for the publishing account. |
 
-Both accept an optional RELEASE_WEBHOOK secret for release status. Renovate remains on Forgejo to avoid duplicate dependency updates.
+Both accept an optional RELEASE_WEBHOOK secret for release status. [Renovate](../.github/workflows/renovate.yaml) runs only on GitHub, Mondays at 04:00 UTC, on changes to renovate.json and by manual dispatch. Set the dry-run input to preview changes. The job uses RENOVATE_TOKEN when available and otherwise uses GITHUB_TOKEN. Enable pull request creation for Actions if using the built-in token. Use a dedicated GitHub token with repository and workflow update permissions for automatic CI on dependency pull requests. RENOVATE_GIT_PRIVATE_KEY is optional for commit signing.
 
 Use an isolated Linux runner labelled ubuntu-latest with Bash, Node, Python 3, OpenSSL, Docker CLI, Buildx and daemon access. Publication also requires permission to install QEMU for non-native builds. Tests use Docker volumes, file copies and in-container probes so the job and daemon can have separate filesystems and networks. Run one job per daemon. Keep pull request jobs isolated from production Docker sockets and credentials.
 

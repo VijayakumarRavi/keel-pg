@@ -39,7 +39,14 @@ ENV PGBACK_DATA=/var/lib/pgbackrest
 # - postgresql-client: provides pg_isready + psql
 # - ca-certificates: TLS root certificates for external notification providers
 # - curl: for container healthcheck probe against the operator's /healthz endpoint
-RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
+# Patch the base OS while retaining the PostgreSQL version advertised by Bake.
+RUN export DEBIAN_FRONTEND=noninteractive \
+    && apt-get update \
+    && apt-mark hold "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-mark unhold "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" \
+    && apt-get install -y --no-install-recommends \
+    util-linux \
     tini \
     curl \
     openssl \
@@ -48,6 +55,12 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-ins
     postgresql-client \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# Use Debian's maintained privilege dropper for the upstream initdb path too.
+RUN sed -i 's/exec gosu postgres /exec setpriv --reuid=postgres --regid=postgres --init-groups -- /' /usr/local/bin/docker-entrypoint.sh \
+    && ! grep -w gosu /usr/local/bin/docker-entrypoint.sh \
+    && rm -f /usr/local/bin/gosu \
+    && setpriv --reuid=postgres --regid=postgres --init-groups -- id -u
 
 # Copy the Rust operator binary
 COPY --from=builder /keel /usr/local/bin/keel

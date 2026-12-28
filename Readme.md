@@ -91,7 +91,7 @@ flowchart TD
         end
 
         PG["PostgreSQL Daemon (Child)"]
-        PGB["pgBackRest CLI (gosu postgres)"]
+        PGB["pgBackRest CLI (setpriv as postgres)"]
     end
 
     STATE -->|"Pre-flight restore"| PGB

@@ -64,7 +64,7 @@ tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
 # For integration test helpers
-testcontainers = "0.23"
+testcontainers = "0.29"
 testcontainers-modules = { version = "0.11", features = ["postgres"] }
 rstest = "0.29"
 

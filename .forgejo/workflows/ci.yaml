@@ -23,7 +23,11 @@ jobs:
       - uses: https://github.com/dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: https://github.com/extractions/setup-just@v3
+      # setup-just uses an unqualified nested action unavailable on the Forgejo mirror.
+      - uses: https://github.com/extractions/setup-crate@4993624604c307fbca528d28a3c8b60fa5ecc859
+        with:
+          repo: casey/just
+          github-token: ''
       - run: just check test
       - run: bash scripts/install-trivy.sh
       - run: trivy fs --scanners vuln --skip-dirs target --severity HIGH,CRITICAL --exit-code 1 .

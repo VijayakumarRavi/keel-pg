@@ -9,6 +9,10 @@ on:
     - cron: '15 3 * * *'
   workflow_dispatch:
 
+# The runner can take more than five minutes to fetch the vulnerability database.
+env:
+  TRIVY_TIMEOUT: 30m
+
 concurrency:
   group: keel-pg-${{ forgejo.event.number || forgejo.ref }}
   cancel-in-progress: false

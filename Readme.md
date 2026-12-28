@@ -534,11 +534,11 @@ cargo test --test data_integrity_test -- --test-threads=1 --nocapture
 docker build -t keel-pg:test .
 ```
 
-### Continuous Integration (Forgejo Actions)
+### Continuous integration on GitHub and Forgejo
 
 Run `just test-all` for native checks, a Docker integration build, SQL and health tests, failure drills and a Garage restore. For the optimized image run `just check test release e2e test-recovery test-s3`.
 
-The [Forgejo workflow](.forgejo/workflows/ci.yaml) gates publishing on tests and scans. See [release and rollback](docs/reliability.md#release-and-rollback).
+[GitHub Actions](.github/workflows/ci.yaml) and [Forgejo Actions](.forgejo/workflows/ci.yaml) gate publishing on the same tests and scans. GitHub publishes to GHCR. Forgejo uses your configured registry. See [release and rollback](docs/reliability.md#release-and-rollback).
 
 ---
 

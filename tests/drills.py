@@ -44,11 +44,14 @@ class Cluster(unittest.TestCase):
     def remove(self):
         docker("rm", "-fv", self.name, check=False)
 
-    def start(self, *extra, wait=True):
-        docker("run", "-d", "--name", self.name, "--label", LABEL,
+    def start(self, *extra, wait=True, cron=None):
+        docker("create", "--name", self.name, "--label", LABEL,
                "-e", "POSTGRES_PASSWORD=disposable", "-e", "PGDATA=/var/lib/postgresql/data",
                "-v", self.data + ":/var/lib/postgresql/data", "-v", self.repo + ":/var/lib/pgbackrest",
                *self.options, *extra, IMAGE)
+        if cron:
+            docker("cp", str(cron), self.name + ":/tmp/keel-cron")
+        docker("start", self.name)
         if wait:
             self.ready()
 
@@ -146,7 +149,7 @@ class Recovery(Cluster):
         with tempfile.TemporaryDirectory() as work:
             cron = Path(work) / "cron"
             cron.write_text("* * * * * pgbackrest --type=incr backup\n")
-            self.start("-v", f"{cron}:/etc/pgbackrest/cronjob:ro")
+            self.start("-e", "CRONFILE=/tmp/keel-cron", cron=cron)
             eventually(lambda: "catching up missed backup" in docker("logs", self.name), 30)
             eventually(lambda: "incr" in self.pg("pgbackrest", "--stanza=production",
                                                 "--output=json", "info"), 45)
@@ -213,10 +216,13 @@ rpc_secret = "{secrets.token_hex(32)}"
 s3_region = "garage"
 api_bind_addr = "0.0.0.0:3900"
 """)
-        docker("run", "-d", "--label", LABEL, "--name", garage, *self.options,
-               "--network-alias", "garage", "-v", f"{path}/garage.toml:/etc/garage.toml:ro",
+        docker("create", "--label", LABEL, "--name", garage, *self.options,
+               "--network-alias", "garage",
                "dxflrs/garage:v2.1.0")
         self.addCleanup(docker, "rm", "-fv", garage, check=False)
+
+        docker("cp", str(path / "garage.toml"), garage + ":/etc/garage.toml")
+        docker("start", garage)
 
         def cli(*args, **kwargs):
             return docker("exec", garage, "/garage", *args, **kwargs)
@@ -248,9 +254,11 @@ http {
   }
 }
 """)
-        docker("run","-d","--label",LABEL,"--name",proxy,*self.options,"--network-alias","s3",
-               "-v",f"{path}:/test:ro","nginx:alpine","nginx","-g","daemon off;","-c","/test/nginx.conf")
+        docker("create","--label",LABEL,"--name",proxy,*self.options,"--network-alias","s3",
+               "nginx:alpine","nginx","-g","daemon off;","-c","/test/nginx.conf")
         self.addCleanup(docker,"rm","-fv",proxy,check=False)
+        docker("cp", str(path), proxy + ":/test")
+        docker("start", proxy)
         self.addCleanup(self.remove)
         def settings(repo):
             values = dict(TYPE="s3", PATH="/keel", S3_URI_STYLE="path", S3_ENDPOINT="s3",

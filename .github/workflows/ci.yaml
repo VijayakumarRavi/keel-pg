@@ -1,0 +1,81 @@
+name: Keel-PG
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+    paths: ['src/**', 'tests/**', 'scripts/**', 'Dockerfile', 'Cargo.*', 'justfile', 'docker-bake.hcl', '.forgejo/workflows/ci.yaml', '.github/workflows/ci.yaml', '.dockerignore']
+  schedule:
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keel-pg-${{ github.event.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v3
+      - run: just check test
+      - run: bash scripts/install-trivy.sh
+      - run: trivy fs --scanners vuln --skip-dirs target --severity HIGH,CRITICAL --exit-code 1 .
+      - name: Docker and Garage recovery drills
+        run: |
+          if [ "${{ github.event_name }}" = schedule ]; then export KEEL_DRILL_ROWS=10000000; fi
+          just build e2e test-recovery test-s3
+
+  publish:
+    needs: checks
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - run: bash scripts/install-trivy.sh
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Test and publish release images
+        env:
+          REPOSITORY: ${{ github.repository }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          export APP="${REGISTRY:?Missing registry}/${REPOSITORY,,}"
+          python3 scripts/release.py "${{ github.sha }}"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom/
+      - name: Notify release status
+        if: always()
+        env:
+          WEBHOOK: ${{ secrets.RELEASE_WEBHOOK }}
+        run: |
+          if [ -n "$WEBHOOK" ]; then
+            curl -fsS --max-time 15 -H 'Content-Type: application/json' \
+              -d '{"text":"Keel-PG ${{ github.sha }} release ${{ job.status }}"}' "$WEBHOOK"
+          fi

@@ -13,7 +13,6 @@
 
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
@@ -501,12 +500,6 @@ fn test_wrong_stanza_causes_container_exit() {
 
     // Step 2: Start a NEW container pointing to the SAME backup repo but with
     // stanza name "staging" and empty PGDATA.
-    let fresh_pgdata = TempDir::new().unwrap();
-    Command::new("chmod")
-        .args(["777", fresh_pgdata.path().to_str().unwrap()])
-        .status()
-        .ok();
-
     let ct2_name = "apgb-wrong-stanza-2";
     let out = Command::new("docker")
         .args([
@@ -523,7 +516,7 @@ fn test_wrong_stanza_causes_container_exit() {
             "-e",
             "PGBACKREST_STANZA=staging", // ← wrong stanza
             "-v",
-            &format!("{}:/var/lib/postgresql/data", fresh_pgdata.path().display()),
+            "/var/lib/postgresql/data",
             "-v",
             &format!("{}:/var/lib/pgbackrest", ct1.pgback_dir.as_ref().unwrap().0),
             IMAGE,
@@ -809,20 +802,23 @@ fn test_corrupt_repo_safety_abort() {
         return;
     }
 
-    let fresh_pgdata = TempDir::new().unwrap();
-    let corrupt_pgback = TempDir::new().unwrap();
-
-    // Create a regular file at the expected backup path to trigger a hard pgbackrest failure
-    std::fs::write(
-        corrupt_pgback.path().join("backup"),
-        "corrupted-file-not-dir",
-    )
-    .unwrap();
-
-    Command::new("docker")
-        .args(["rm", "-f", "apgb-corrupt-repo-test"])
-        .output()
-        .ok();
+    // Create the invalid path on the daemon, even when the job runs in a sibling container.
+    let corrupt_pgback = Volume::new();
+    let mount = format!("{}:/var/lib/pgbackrest", corrupt_pgback.0);
+    assert!(Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "-v",
+            &mount,
+            "--entrypoint",
+            "touch",
+            IMAGE,
+            "/var/lib/pgbackrest/backup"
+        ])
+        .status()
+        .unwrap()
+        .success());
 
     let out = Command::new("docker")
         .args([
@@ -839,9 +835,9 @@ fn test_corrupt_repo_safety_abort() {
             "-e",
             "PGBACKREST_REPO1_PATH=/var/lib/pgbackrest/backup",
             "-v",
-            &format!("{}:/var/lib/postgresql/data", fresh_pgdata.path().display()),
+            "/var/lib/postgresql/data",
             "-v",
-            &format!("{}:/var/lib/pgbackrest", corrupt_pgback.path().display()),
+            &mount,
             IMAGE,
         ])
         .output()

@@ -4,7 +4,7 @@ on:
     branches: [master]
   push:
     branches: [master]
-    paths: ['src/**', 'tests/**', 'scripts/**', 'Dockerfile', 'Cargo.*', 'justfile', 'docker-bake.hcl', '.forgejo/workflows/ci.yaml']
+    paths: ['src/**', 'tests/**', 'scripts/**', 'Dockerfile', 'Cargo.*', 'justfile', 'docker-bake.hcl', '.forgejo/workflows/ci.yaml', '.github/workflows/ci.yaml', '.dockerignore']
   schedule:
     - cron: '15 3 * * *'
   workflow_dispatch:
@@ -17,14 +17,15 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: https://github.com/dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: https://github.com/Swatinem/rust-cache@v2
       - uses: https://github.com/extractions/setup-just@v3
       - run: just check test
-      - uses: https://github.com/aquasecurity/setup-trivy@v0.2.4
+      - run: bash scripts/install-trivy.sh
       - run: trivy fs --scanners vuln --skip-dirs target --severity HIGH,CRITICAL --exit-code 1 .
       - name: Docker and Garage recovery drills
         run: |
@@ -33,19 +34,30 @@ jobs:
 
   publish:
     needs: checks
+    env:
+      REGISTRY: ${{ vars.ACTIONS_REGISTRY }}
     if: forgejo.ref == 'refs/heads/master' && (forgejo.event_name == 'push' || forgejo.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
-      - uses: https://github.com/aquasecurity/setup-trivy@v0.2.4
-      - uses: docker/login-action@v4
+      - uses: actions/checkout@v4
         with:
-          registry: ${{ vars.ACTIONS_REGISTRY }}
+          persist-credentials: false
+      - uses: https://github.com/docker/setup-qemu-action@v4
+      - uses: https://github.com/docker/setup-buildx-action@v4
+      - run: bash scripts/install-trivy.sh
+      - uses: https://github.com/docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
           username: ${{ forgejo.actor }}
           password: ${{ secrets.ACTIONS_TOKEN }}
-      - run: python3 scripts/release.py "${{ forgejo.sha }}"
+      - name: Test and publish release images
+        env:
+          REPOSITORY: ${{ forgejo.repository }}
+          SOURCE: ${{ forgejo.server_url }}/${{ forgejo.repository }}
+        run: |
+          export APP="${REGISTRY:?Missing registry}/${REPOSITORY,,}"
+          python3 scripts/release.py "${{ forgejo.sha }}"
+        shell: bash
       - uses: actions/upload-artifact@v3
         if: always()
         with:

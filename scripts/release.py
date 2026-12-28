@@ -1,4 +1,4 @@
-"""Forgejo only. Test each local candidate, then promote immutable registry digests."""
+"""Test each local candidate, then promote immutable registry digests."""
 import json
 import os
 import re

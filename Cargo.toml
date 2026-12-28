@@ -65,7 +65,7 @@ assert_cmd = "2"
 predicates = "3"
 # For integration test helpers
 testcontainers = "0.23"
-testcontainers-modules = { version = "0.11", features = ["postgres"] }
+testcontainers-modules = { version = "0.16", features = ["postgres"] }
 rstest = "0.29"
 
 [profile.release]
